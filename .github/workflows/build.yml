@@ -210,7 +210,10 @@ jobs:
                   if (event.keyCode == android.view.KeyEvent.KEYCODE_BUTTON_SELECT ||
                       event.keyCode == android.view.KeyEvent.KEYCODE_BUTTON_START) {
                       val ok = android.view.KeyEvent(
-                          event.action, android.view.KeyEvent.KEYCODE_DPAD_CENTER)
+                          event.downTime, event.eventTime, event.action,
+                          android.view.KeyEvent.KEYCODE_DPAD_CENTER,
+                          event.repeatCount, event.metaState, event.deviceId,
+                          event.scanCode, event.flags, event.source)
                       return super.dispatchKeyEvent(ok)
                   }
                   return super.dispatchKeyEvent(event)
@@ -1381,7 +1384,10 @@ jobs:
                   if (event.keyCode == android.view.KeyEvent.KEYCODE_BUTTON_SELECT ||
                       event.keyCode == android.view.KeyEvent.KEYCODE_BUTTON_START) {
                       val ok = android.view.KeyEvent(
-                          event.action, android.view.KeyEvent.KEYCODE_DPAD_CENTER)
+                          event.downTime, event.eventTime, event.action,
+                          android.view.KeyEvent.KEYCODE_DPAD_CENTER,
+                          event.repeatCount, event.metaState, event.deviceId,
+                          event.scanCode, event.flags, event.source)
                       return super.dispatchKeyEvent(ok)
                   }
                   return super.dispatchKeyEvent(event)

@@ -2881,23 +2881,17 @@ class _PlayerScreenState extends State<PlayerScreen> with WindowListener {
       return true;
     }
 
-    // 电视盒子兜底：运营商盒子（红外/蓝牙遥控器）的「确定」有的 ROM 会
-    // 上报成非标准键码，Dart 侧所有已知分支都匹配不上，表现就是「按 OK
-    // 完全没反应」。已知键都在上面 return 了；走到这里还认不出来的按下
-    // 事件，在电视端一律按 OK 处理，并记录真实键码便于后续精确收敛
+    // 电视端未知 OK 的抬起/连发先完成配对；未知「按下」则放到所有已知
+    // 数字、Info、媒体键之后再兜底，避免把正常遥控器按键抢成 OK。
     if (context.read<PlayerController>().isTv) {
-      if (isDown && _isTvOkLikeKey(event)) {
-        WebDiag.log('tv_ok_fallback logical=${k.debugName} keyId=${k.keyId} '
-            'physical=${event.physicalKey.debugName}');
-        _okUnknownKeyHeld = true;
-        _okDown();
+      if (isUp && _okUnknownKeyHeld) {
+        _okUnknownKeyHeld = false;
+        _okUp();
         _okLastActivity = DateTime.now();
         _kickOkCommitTimer();
         return true;
       }
-      if (isUp && _okUnknownKeyHeld) {
-        _okUnknownKeyHeld = false;
-        _okUp();
+      if (event is KeyRepeatEvent && _okUnknownKeyHeld) {
         _okLastActivity = DateTime.now();
         _kickOkCommitTimer();
         return true;
@@ -2975,6 +2969,21 @@ class _PlayerScreenState extends State<PlayerScreen> with WindowListener {
     }
     if (k == LogicalKeyboardKey.mediaRewind) {
       _singleSeekStep(true);
+      return true;
+    }
+
+    // 电视盒子未知 OK 按下兜底必须最后执行：数字、Info、播放/暂停、
+    // 曲目、快进快退等已知键已在上面各自 return。部分红外/蓝牙遥控器
+    // 这些键的 character 为空，若兜底提前就会全部被误当成 OK。
+    if (context.read<PlayerController>().isTv &&
+        isDown &&
+        _isTvOkLikeKey(event)) {
+      WebDiag.log('tv_ok_fallback logical=${k.debugName} keyId=${k.keyId} '
+          'physical=${event.physicalKey.debugName}');
+      _okUnknownKeyHeld = true;
+      _okDown();
+      _okLastActivity = DateTime.now();
+      _kickOkCommitTimer();
       return true;
     }
 
