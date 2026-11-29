@@ -132,14 +132,6 @@ class _PlayerScreenState extends State<PlayerScreen> with WindowListener {
   /// 重复事件丢掉 —— 用户看到的正是「切完线路第一下 OK 没反应」）
   DateTime? _okHeldAt;
 
-  /// 电视盒子：OK 按下即执行短按动作（不等抬起），此标记用于把随后
-  /// 迟到的抬起边沿吞掉，避免同一次按键执行两遍（开→关）
-  bool _okTapFired = false;
-
-  /// 上一次「按下即执行」的时刻：系统重复 KeyDown / 遥控器一次按键发
-  /// 两个键码时，短间隔内的第二次按下直接丢弃
-  DateTime? _okTapAt;
-
   /// 电视端「未知键码当 OK」兜底正在按住中（用于把对应的抬起也配对掉）
   bool _okUnknownKeyHeld = false;
 
@@ -160,6 +152,22 @@ class _PlayerScreenState extends State<PlayerScreen> with WindowListener {
   /// 不能落入「面板外短按」（播放/暂停、重开频道列表）
   bool _okDownInPanel = false;
   bool _okLongFired = false;
+
+  /// 最近一次 OK 相关事件（按下/抬起/连发）的时刻：电视盒子蓝牙/红外
+  /// 遥控的抬起边沿经常丢失，单靠 [_okHeld] 分不清「还在按住」还是
+  /// 「抬起丢了」。按住时系统会持续发连发（KeyRepeat / 重复 KeyDown），
+  /// 不断刷新这个时间戳；松手（含抬起丢失）后不再有事件进来，据此区分
+  /// 两种状态——短按不会被误判成长按，长按也能正确呼出底栏。
+  DateTime? _okLastActivity;
+
+  /// OK 短按动作是否已提交（含电视端抬起丢失兜底定时器提交的那次），
+  /// 防止迟到的抬起又把短按执行第二遍。
+  bool _okShortFired = false;
+
+  /// 电视端抬起丢失兜底定时器：按下后若一段时间无连发活动（=已松手但
+  /// 抬起没来）且未触发长按，就提交短按动作，保证电视端短按一定生效。
+  Timer? _okCommitTimer;
+
   Timer? _arrowLongTimer;
   bool _arrowDown = false;
   bool _arrowLongFired = false;
@@ -640,6 +648,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WindowListener {
     _numTimer?.cancel();
     _tuneDebounce?.cancel();
     _okLongTimer?.cancel();
+    _okCommitTimer?.cancel();
     _arrowLongTimer?.cancel();
     _lyricNudgeTimer?.cancel();
     _lyricOffsetCommitTimer?.cancel();
@@ -717,13 +726,12 @@ class _PlayerScreenState extends State<PlayerScreen> with WindowListener {
   void _resetKeyPairState() {
     _okHeld = false;
     _okHeldAt = null;
+    _okLastActivity = null;
     _okDownInPanel = false;
     _okLongFired = false;
+    _okShortFired = false;
     _okLongTimer?.cancel();
-    // 电视端「按下即执行」的配对标记也要清：切台/切源后迟到的抬起
-    // 不能把下一次按下误当成同一次按键吞掉
-    _okTapFired = false;
-    _okTapAt = null;
+    _okCommitTimer?.cancel();
     _okUnknownKeyHeld = false;
     _arrowDown = false;
     _arrowLongFired = false;
@@ -1093,6 +1101,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WindowListener {
                             setState(() => _leftDrawerOpen = false);
                             _toggleSettings();
                           },
+                          okStillHeld: _okStillHeld,
                         ),
 
                       // 右侧 EPG 面板
@@ -1827,11 +1836,16 @@ class _PlayerScreenState extends State<PlayerScreen> with WindowListener {
         // 复位配对状态并关闭弹层（等同「关闭」按钮）
         _okHeld = true;
         _okLongTimer?.cancel();
+        _okCommitTimer?.cancel();
+        _okLongFired = false;
+        _okShortFired = false;
         Navigator.of(context).maybePop();
       } else if (isUp) {
         _okHeld = false;
         _okLongTimer?.cancel();
+        _okCommitTimer?.cancel();
         _okLongFired = false;
+        _okShortFired = false;
       }
       return true;
     }
@@ -2822,6 +2836,15 @@ class _PlayerScreenState extends State<PlayerScreen> with WindowListener {
       if (_dropDupKey(isDown ? 'ok:d' : 'ok:u', 'flutter')) return true;
       if (isDown) _okDown();
       if (isUp) _okUp();
+      // 记录最近一次 OK 事件（含 KeyRepeat 连发）——必须放在 _okDown 之后：
+      // 若在前面赋值，当前事件会把 _okLastActivity 刷成「现在」，_okDown 里
+      // 用活动判据判断「是否还按住」就永远成立，抬起丢失后的下一次按键
+      // 会被当成连发吞掉、再也按不动。放在后面，_okDown 看到的是上一次
+      // 活动时间，能正确识别「静默超 150ms = 已松手 = 新按下」并复位状态。
+      _okLastActivity = DateTime.now();
+      // 连发被 _okDown 吞掉也要刷新兜底窗口，否则按住时 150ms 静默会被
+      // 误判成松手、提前提交短按
+      _kickOkCommitTimer();
       return true;
     }
     if (k == LogicalKeyboardKey.arrowLeft ||
@@ -2868,11 +2891,15 @@ class _PlayerScreenState extends State<PlayerScreen> with WindowListener {
             'physical=${event.physicalKey.debugName}');
         _okUnknownKeyHeld = true;
         _okDown();
+        _okLastActivity = DateTime.now();
+        _kickOkCommitTimer();
         return true;
       }
       if (isUp && _okUnknownKeyHeld) {
         _okUnknownKeyHeld = false;
         _okUp();
+        _okLastActivity = DateTime.now();
+        _kickOkCommitTimer();
         return true;
       }
     }
@@ -2954,47 +2981,83 @@ class _PlayerScreenState extends State<PlayerScreen> with WindowListener {
     return false;
   }
 
-  /// OK 按下边沿（首次按下；系统自动重复由 _okHeld 去重）。
-  /// 面板打开：转发面板；否则启动 500ms 长按计时。
+  /// OK 键此刻是否仍被物理按住。
+  ///
+  /// 电视盒子抬起边沿丢失时 [_okHeld] 会一直停在 true，不能用来判断。
+  /// 改用「最近一次 OK 事件距今多久」：按住时连发会持续刷新
+  /// [_okLastActivity]，松手（含抬起丢失）后不再有事件，超过该窗口即
+  /// 视为已松开——短按不会被误判成长按，长按也能正确呼出底栏。
+  static const Duration _okHoldActiveWindow = Duration(milliseconds: 150);
+  bool _okStillHeld() {
+    final last = _okLastActivity;
+    if (last == null) return _okHeld;
+    return DateTime.now().difference(last) < _okHoldActiveWindow;
+  }
+
+  /// 电视端抬起丢失兜底：每个 OK 事件（按下/连发/抬起）都会刷新这个
+  /// [_okHoldActiveWindow] 定时器。按住时连发不断刷新，永远到不了点；
+  /// 一旦松手（含抬起丢失），[_okHoldActiveWindow] 内无事件即到点，按
+  /// 短按提交。抬起可靠的设备由 [_okUp] 直接提交，本定时器被
+  /// [_okShortFired] 或取消拦住，不会重复执行。
+  ///
+  /// 仅电视端生效：桌面/手机抬起边沿可靠，[_okUp] 已覆盖，不必兜底。
+  void _kickOkCommitTimer() {
+    if (!context.read<PlayerController>().isTv) return;
+    if (_okLongFired || _okShortFired) return;
+    if (!_okHeld) return;
+    // 面板/换台预览期间由各自逻辑处理 OK，这里不插手
+    if (_navPanelOpen || _bottomPanelActive || _tunePending) return;
+    _okCommitTimer?.cancel();
+    _okCommitTimer = Timer(_okHoldActiveWindow, () {
+      if (!mounted) return;
+      if (_okLongFired || _okShortFired) return;
+      if (!_okHeld) return;
+      if (_navPanelOpen || _bottomPanelActive) return;
+      _okShortFired = true;
+      _fireOkShortPress();
+    });
+  }
+
+  /// OK 按下边沿（首次按下；系统自动重复由 [_okHeld] 去重）。
+  /// 面板打开：转发面板；否则启动 500ms 长按计时（= 底部控制面板）。
+  ///
+  /// 电视端抬起边沿不可靠：不再「按下即执行」（那样长按永远等不到、一
+  /// 按就先开出左侧列表，连发还会溜进列表起收藏计时——表现为「长按 OK
+  /// 跳出左侧面板并收藏」）。改为短按在抬起时提交；若抬起丢失，由
+  /// [_okCommitTimer] 兜底提交；长按靠 [_okStillHeld] 确认仍按住才触发。
   void _okDown() {
-    // 电视盒子（Android TV / 运营商 IPTV 盒子）：蓝牙遥控器的 OK 抬起
-    // 边沿经常丢失（实测 E900V22C / 睿宁科技 TV），短按会一直等不到
-    // 抬起，最后落到 500ms 长按逻辑去呼出底部控制面板——用户看到的就是
-    // 「按 OK 左侧节目列表不出来」。电视端 OK 的主语义本来就是呼出频道
-    // 列表，因此改成「按下即执行」，抬起迟到也只会被吞掉；手机/桌面仍
-    // 保留按下-抬起配对（长按 OK = 控制面板）。
     final tvOk = context.read<PlayerController>().isTv;
     if (_okHeld) {
-      // 按住状态自愈：正常长按会不断收到重复按下，间隔远小于 1.2 秒。
-      // 超过这个时长还停在 true，只能是「抬起事件丢了」（切源/重建/
-      // 焦点被抢时常见）——继续吞键就会变成「怎么按都不响应」，
-      // 这里当作新的一次按下处理，不再等一个永远不来的抬起
       final age = _okHeldAt == null
           ? 99999
           : DateTime.now().difference(_okHeldAt!).inMilliseconds;
-      // 电视端：抬起边沿本来就不可靠，_okHeld 会长期停在 true。
-      // 短于 500ms 的再次按下视为系统重复/一次按键双码；超过就一定是
-      // 用户新按的一次（500ms 内连点两下遥控器几乎不可能）
-      if (tvOk && age >= 500) {
-        WebDiag.log('ok_held_tv_repress age=${age}ms');
-        _okHeld = false;
-        _okLongFired = false;
-        _okDownInPanel = false;
-        _okLongTimer?.cancel();
-      } else if (age < 1200) {
-        WebDiag.log('ok_eaten reason=held age=${age}ms');
+      // 是否仍在按住：电视端靠连发活动（抬起丢失时 _okHeld 不可信）；
+      // 桌面/手机抬起可靠，沿用原按时长自愈
+      final stillHeld = tvOk ? _okStillHeld() : (age < 1200);
+      if (stillHeld) {
+        // 仍在按住：吞掉连发。已触发长按的尤其不能重入面板起收藏计时
+        // （否则就是「长按 OK 跳出左侧面板并收藏」）。
+        WebDiag.log(_okLongFired
+            ? 'ok_eaten reason=long_fired'
+            : 'ok_eaten reason=held${tvOk ? '_active' : ''} age=${age}ms');
         return;
-      } else {
-        WebDiag.log('ok_held_stale age=${age}ms');
-        _okHeld = false;
-        _okLongFired = false;
-        _okDownInPanel = false;
-        _okLongTimer?.cancel();
       }
+      // 活动中断 / 超时：抬起边沿丢了，当作一次新的按下。必须把长按、
+      // 短按、面板标记全清干净——否则泄漏的标记会让下一次按 OK 被吞掉
+      // 或误收藏（用户实测：抽屉里按 OK 只收藏不播放）。
+      WebDiag.log('ok_held_repress_lostup age=${age}ms long=$_okLongFired');
+      _okHeld = false;
+      _okLongFired = false;
+      _okShortFired = false;
+      _okDownInPanel = false;
+      _okLongTimer?.cancel();
+      _okCommitTimer?.cancel();
     }
     _okHeld = true;
     _okHeldAt = DateTime.now();
+    _okLastActivity = _okHeldAt;
     _okLongFired = false;
+    _okShortFired = false;
     // 待选台：OK 打开频道列表，不再触发长按面板
     if (_standbyListIntercept()) {
       WebDiag.log('ok_eaten reason=standby');
@@ -3014,30 +3077,31 @@ class _PlayerScreenState extends State<PlayerScreen> with WindowListener {
       return;
     }
     _okLongTimer?.cancel();
+    _okCommitTimer?.cancel();
     // 换台预览待提交：OK 就是「别等了，现在切」，不进长按呼面板逻辑
     if (_tunePending) {
       WebDiag.log('ok_eaten reason=tune_pending');
       return;
     }
-    if (tvOk) {
-      // 电视端按下即执行短按；遥控器一次按键发两个键码时第二次丢弃
-      final now = DateTime.now();
-      final dup = _okTapAt != null &&
-          now.difference(_okTapAt!) < const Duration(milliseconds: 350);
-      _okTapAt = now;
-      _okTapFired = true;
-      if (!dup) _fireOkShortPress();
-      return;
-    }
+    // 长按 OK = 呼出/收起底部控制面板。电视端到点时必须确认物理键仍在
+    // 按住（[_okStillHeld]）：否则一次短按的抬起丢了，也会在 500ms 被
+    // 误判成长按——这正是旧版「按 OK 不出左侧列表、反而弹底栏」的根因。
+    // 桌面/手机抬起可靠，[_okHeld] 已足够，不额外加门。
     _okLongTimer = Timer(const Duration(milliseconds: 500), () {
+      if (!_okHeld) return;
+      // 电视端：到点时已松手（抬起丢失）就不算长按，短按由
+      // [_kickOkCommitTimer] 的活动静默兜底提交；只有仍按住才是长按。
+      if (tvOk && !_okStillHeld()) return;
       _okLongFired = true;
+      _okCommitTimer?.cancel();
       // 长按 OK = 呼出/收起控制面板（内部有播放状态守卫）
       _toggleBottomPanel();
     });
   }
 
   /// OK 短按语义：点播暂停/播放；直播/网页频道 = 呼出或收起左侧列表。
-  /// 抬起边沿与「电视盒子按下即执行」两条路径共用，保证行为一致
+  /// 统一提交入口：[_okUp]（抬起可靠）或 [_kickOkCommitTimer]（电视端
+  /// 抬起丢失兜底）两条路径都从这里触发，[_okShortFired] 保证只执行一次
   void _fireOkShortPress() {
     final c = context.read<PlayerController>();
     // 点播短按 OK = 暂停/播放；直播/网页频道 = 呼出或收起节目列表
@@ -3051,8 +3115,12 @@ class _PlayerScreenState extends State<PlayerScreen> with WindowListener {
     }
   }
 
-  /// OK 抬起边沿：面板打开时转发；否则长按不触发、短按按播放状态处理
+  /// OK 抬起边沿：面板打开时转发；否则长按不触发、短按按播放状态处理。
+  ///
+  /// 电视端短按也统一从这里提交（[_okCommitTimer] 兜底已提交的会被
+  /// [_okShortFired] 挡住，不会重复执行）。
   void _okUp() {
+    _okLastActivity = DateTime.now();
     if (!_okHeld) {
       // 只有抬起、没有按下：说明按下边沿在切源/重建里被丢了
       // （或被子线程去重误杀），留痕便于定位「按了没反应」
@@ -3062,13 +3130,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WindowListener {
     _okHeld = false;
     _okHeldAt = null;
     _okLongTimer?.cancel();
-    // 电视端「按下即执行」已经处理过这一次按键：迟到的抬起只吞掉
-    if (_okTapFired) {
-      _okTapFired = false;
-      _okDownInPanel = false;
-      _okLongFired = false;
-      return;
-    }
+    _okCommitTimer?.cancel();
     // 按下时面板是打开的（选台/按钮操作可能在按下边沿已关闭面板），
     // 这次抬起仍属于面板内操作，绝不能落到短按逻辑里——否则频道列表
     // 选台后松手会触发「面板外短按」= 播放/暂停切换或重开列表（串台感）
@@ -3082,26 +3144,34 @@ class _PlayerScreenState extends State<PlayerScreen> with WindowListener {
         _bottomPanelRemoteKey('ok', false);
       }
       _okLongFired = false;
+      _okShortFired = false;
       return;
     }
     // 换台预览待提交：OK 抬起即刻切到预览台（不必再等停留计时）
     if (_tunePending) {
       _commitTune();
       _okLongFired = false;
+      _okShortFired = false;
       return;
     }
     if (_navPanelOpen) {
       _panelKey('ok', false);
+      _okLongFired = false;
+      _okShortFired = false;
       return;
     }
     if (_bottomPanelActive) {
       _bottomPanelRemoteKey('ok', false);
+      _okLongFired = false;
+      _okShortFired = false;
       return;
     }
-    if (!_okLongFired) {
+    // 短按尚未提交（电视端兜底定时器还没来得及提交）且未触发长按 → 提交短按
+    if (!_okLongFired && !_okShortFired) {
       _fireOkShortPress();
     }
     _okLongFired = false;
+    _okShortFired = false;
   }
 
   /// ←/→ 按下边沿。面板打开：转发面板内导航；
@@ -4217,7 +4287,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WindowListener {
         if (action == 'ok') {
           _okHeld = false;
           _okLongTimer?.cancel();
+          _okCommitTimer?.cancel();
           _okLongFired = false;
+          _okShortFired = false;
         } else if (action == 'left' || action == 'right') {
           _arrowDown = false;
           _arrowLongTimer?.cancel();
@@ -4276,6 +4348,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WindowListener {
     if (action == 'ok') {
       if (_dropDupKey(isDown ? 'ok:d' : 'ok:u', 'native')) return;
       isDown ? _okDown() : _okUp();
+      _okLastActivity = DateTime.now();
+      _kickOkCommitTimer();
       return;
     }
     if (action == 'left') {

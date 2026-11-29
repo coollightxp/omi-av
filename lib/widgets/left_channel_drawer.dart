@@ -31,6 +31,13 @@ class LeftChannelDrawer extends StatefulWidget {
   /// 空列表时「去设置添加」按钮回调
   final VoidCallback? onOpenSettings;
 
+  /// 由播放页注入：OK 键此刻是否仍被物理按住。
+  ///
+  /// 电视盒子抬起边沿丢失时，抽屉「长按 OK 收藏」的 800ms 定时器到点
+  /// 无法区分「还在按住（真长按 → 收藏）」还是「已松手但抬起没来
+  /// （短按 → 播放）」。没有这个判据，点一下 OK 也会被当成长按收藏。
+  final bool Function()? okStillHeld;
+
   const LeftChannelDrawer({
     super.key,
     required this.isOpen,
@@ -40,6 +47,7 @@ class LeftChannelDrawer extends StatefulWidget {
     this.onHoverMove,
     this.onChannelTap,
     this.onOpenSettings,
+    this.okStillHeld,
   });
 
   @override
@@ -165,6 +173,26 @@ class LeftChannelDrawerState extends State<LeftChannelDrawer> {
       nowFav ? '已收藏到〈$scene〉：$name' : '已取消收藏：$name',
       icon: Icons.star,
     );
+  }
+
+  /// 播放键盘高亮选中的频道（短按 OK / 抬起丢失兜底）。
+  ///
+  /// 抽出来复用：正常抬起在 [handleRemoteKey] 里播；电视端抬起丢失时，
+  /// 长按收藏定时器到点发现已松手，也走这里播，避免「点一下 OK 变收藏」。
+  void _playKeyboardChannel(PlayerController controller, List<Channel> channels) {
+    // 播放内核重建期间防抖：连按 OK 只执行一次，避免频道乱跳
+    if (_lastPlayAt != null &&
+        DateTime.now().difference(_lastPlayAt!) <
+            const Duration(milliseconds: 800)) {
+      return;
+    }
+    // 索引边界检查：EPG/频道列表刷新可能导致数组长度变化
+    final idx = _kbChannelIndex.clamp(0, channels.length - 1);
+    _lastPlayAt = DateTime.now();
+    final channel = channels[idx];
+    controller.playChannel(channel);
+    widget.onChannelTap?.call();
+    widget.onClose();
   }
 
   /// 频道正在播出的节目名。命中缓存直接返回；空结果不缓存，
@@ -413,10 +441,16 @@ class LeftChannelDrawerState extends State<LeftChannelDrawer> {
             _okLongFired = false;
             _okLongTimer?.cancel();
             _okLongTimer = Timer(const Duration(milliseconds: 800), () {
-              // 蓝牙遥控器的抬起事件可能迟到甚至丢失：计时器到点时抽屉
-              // 可能已经因别的原因关掉，绝不能在抽屉不可见时还偷偷收藏
-              // （用户实测：点一下 OK 也收藏了）
+              // 蓝牙/红外遥控器的抬起事件可能迟到甚至丢失：计时器到点时
+              // 抽屉可能已经因别的原因关掉，绝不能在抽屉不可见时还偷偷
+              // 收藏（用户实测：点一下 OK 也收藏了）
               if (!widget.isOpen || !mounted) return;
+              // 电视端：到点时若已松手（抬起丢失），这其实是一次短按，
+              // 应播放而不是收藏；只有确实仍在按住才算长按
+              if (!(widget.okStillHeld?.call() ?? true)) {
+                _playKeyboardChannel(controller, channels);
+                return;
+              }
               _okLongFired = true;
               final idx = _kbChannelIndex.clamp(0, channels.length - 1);
               _toggleFavorite(channels[idx]);
@@ -435,19 +469,7 @@ class LeftChannelDrawerState extends State<LeftChannelDrawer> {
             break;
           }
           _okLongTimer?.cancel();
-          // 播放内核重建期间防抖：连按 OK 只执行一次，避免频道乱跳
-          if (_lastPlayAt != null &&
-              DateTime.now().difference(_lastPlayAt!) <
-                  const Duration(milliseconds: 800)) {
-            break;
-          }
-          // 索引边界检查：EPG/频道列表刷新可能导致数组长度变化
-          final idx = _kbChannelIndex.clamp(0, channels.length - 1);
-          _lastPlayAt = DateTime.now();
-          final channel = channels[idx];
-          controller.playChannel(channel);
-          widget.onChannelTap?.call();
-          widget.onClose();
+          _playKeyboardChannel(controller, channels);
       }
     }
   }

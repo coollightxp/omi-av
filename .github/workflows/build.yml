@@ -56,13 +56,31 @@ jobs:
       - name: Create Android project files
         run: flutter create . --platforms=android --project-name omi
 
-      - name: Apply app icon (视频取景框)
+      - name: Apply app icon (深蓝电视机，与启动图一致)
         run: |
-          cp branding/android/mipmap-mdpi/ic_launcher.png    android/app/src/main/res/mipmap-mdpi/ic_launcher.png
-          cp branding/android/mipmap-hdpi/ic_launcher.png    android/app/src/main/res/mipmap-hdpi/ic_launcher.png
-          cp branding/android/mipmap-xhdpi/ic_launcher.png   android/app/src/main/res/mipmap-xhdpi/ic_launcher.png
-          cp branding/android/mipmap-xxhdpi/ic_launcher.png  android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png
-          cp branding/android/mipmap-xxxhdpi/ic_launcher.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          # 传统 PNG + Android 8+ 自适应前景必须一起替换。只换
+          # ic_launcher.png 时，部分 ROM/桌面会走 anydpi 或缓存旧图，
+          # 表现为安装后、重启后又变回旧图标。
+          for d in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+            cp branding/android/mipmap-$d/ic_launcher.png \
+               android/app/src/main/res/mipmap-$d/ic_launcher.png
+            cp branding/android/mipmap-$d/ic_launcher_foreground.png \
+               android/app/src/main/res/mipmap-$d/ic_launcher_foreground.png
+          done
+          mkdir -p android/app/src/main/res/mipmap-anydpi-v26
+          mkdir -p android/app/src/main/res/drawable
+          cp branding/android/mipmap-anydpi-v26/ic_launcher.xml \
+             android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+          cp branding/android/drawable/ic_launcher_background.xml \
+             android/app/src/main/res/drawable/ic_launcher_background.xml
+          # 圆形桌面也与普通图标共用同一资源：Android 8+ 由桌面套圆形
+          # 遮罩，旧系统继续使用同一套深蓝电视机 PNG。
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          sed -i 's|android:icon="@mipmap/ic_launcher"|android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher"|' $MANIFEST
+          grep -q 'android:roundIcon="@mipmap/ic_launcher"' $MANIFEST || {
+            echo "::error::Android roundIcon patch failed"
+            exit 1
+          }
           # 通知栏小图标：App 精灵的白色剪影（Android 状态栏强制按 alpha
           # 蒙版染色，彩色原图会变成色块；剪影保形，观感与各厂商一致）
           for d in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
@@ -1209,13 +1227,31 @@ jobs:
       - name: Create Android project files
         run: flutter create . --platforms=android --project-name omi
 
-      - name: Apply app icon (视频取景框)
+      - name: Apply app icon (深蓝电视机，与启动图一致)
         run: |
-          cp branding/android/mipmap-mdpi/ic_launcher.png    android/app/src/main/res/mipmap-mdpi/ic_launcher.png
-          cp branding/android/mipmap-hdpi/ic_launcher.png    android/app/src/main/res/mipmap-hdpi/ic_launcher.png
-          cp branding/android/mipmap-xhdpi/ic_launcher.png   android/app/src/main/res/mipmap-xhdpi/ic_launcher.png
-          cp branding/android/mipmap-xxhdpi/ic_launcher.png  android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png
-          cp branding/android/mipmap-xxxhdpi/ic_launcher.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          # 传统 PNG + Android 8+ 自适应前景必须一起替换。只换
+          # ic_launcher.png 时，部分 ROM/桌面会走 anydpi 或缓存旧图，
+          # 表现为安装后、重启后又变回旧图标。
+          for d in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+            cp branding/android/mipmap-$d/ic_launcher.png \
+               android/app/src/main/res/mipmap-$d/ic_launcher.png
+            cp branding/android/mipmap-$d/ic_launcher_foreground.png \
+               android/app/src/main/res/mipmap-$d/ic_launcher_foreground.png
+          done
+          mkdir -p android/app/src/main/res/mipmap-anydpi-v26
+          mkdir -p android/app/src/main/res/drawable
+          cp branding/android/mipmap-anydpi-v26/ic_launcher.xml \
+             android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+          cp branding/android/drawable/ic_launcher_background.xml \
+             android/app/src/main/res/drawable/ic_launcher_background.xml
+          # 圆形桌面也与普通图标共用同一资源：Android 8+ 由桌面套圆形
+          # 遮罩，旧系统继续使用同一套深蓝电视机 PNG。
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          sed -i 's|android:icon="@mipmap/ic_launcher"|android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher"|' $MANIFEST
+          grep -q 'android:roundIcon="@mipmap/ic_launcher"' $MANIFEST || {
+            echo "::error::Android roundIcon patch failed"
+            exit 1
+          }
           # 通知栏小图标：App 精灵的白色剪影（Android 状态栏强制按 alpha
           # 蒙版染色，彩色原图会变成色块；剪影保形，观感与各厂商一致）
           for d in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
