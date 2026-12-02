@@ -2956,10 +2956,16 @@ class PlayerController extends ChangeNotifier {
   }
 
   /// 数字选台部分匹配：返回序号以 [buffer] 开头的第一个频道。
-  /// 供输入提示"123 → CCTV-1 综合"；无匹配返回 null
+  /// 供输入提示"123 → CCTV-1 综合"；无匹配返回 null。
+  ///
+  /// 列表口径必须与 [playChannelByNumber] / [channelNumberOf] 一致：
+  /// 电台走跨源目录（[_switchDomainChannels]），电视走当前源。原先
+  /// 写死查 [flatChannels]（电视列表），电台模式下输入数字时 OSD
+  /// 预览后缀拿到的是电视频道，和实际跳过去的电台台名/序号对不上
+  /// （用户实测「电台输入数字，显示的台排名不对」）。
   Channel? previewChannelByNumber(int buffer) {
     if (buffer <= 0) return null;
-    final all = flatChannels;
+    final all = _switchDomainChannels;
     final prefix = buffer.toString();
     for (var i = 0; i < all.length; i++) {
       if ((i + 1).toString().startsWith(prefix)) return all[i];
