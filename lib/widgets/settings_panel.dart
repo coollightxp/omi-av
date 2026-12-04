@@ -2325,7 +2325,7 @@ class _EpgTabState extends State<_EpgTab> {
                   title: builtin && !e.name.contains('内置')
                       ? '${e.name} · 内置'
                       : e.name,
-                  subtitle: builtin ? '每天从央视网获取今天+明天，不走第三方 EPG 站点' : e.url,
+                  subtitle: builtin ? '每天从央视网 + 央视频官方接口获取，不走第三方 EPG 站点' : e.url,
                   icon: builtin ? Icons.live_tv : Icons.menu_book,
                   isCurrent: isCurrent,
                   onSelect: isCurrent ? null : () => controller.selectEpg(e.id),
@@ -4342,7 +4342,7 @@ class _BuiltinListConfig {
   });
 }
 
-/// 内置央视节目单（EPG）更新状态。
+/// 内置节目单（EPG）更新状态。
 ///
 /// 自动刷新是静默的：成功时日期会变，失败时日期一直停在旧值，
 /// 用户分不清「没到期」和「一直失败」。这里显示上次成功更新时间、
@@ -4405,7 +4405,7 @@ class _BuiltinEpgStatusState extends State<_BuiltinEpgStatus> {
             children: [
               const Icon(Icons.event_note, size: 16, color: Colors.white60),
               const SizedBox(width: 8),
-              const Text('内置央视节目单',
+              const Text('内置节目单',
                   style: TextStyle(
                       color: Colors.white,
                       fontSize: 14,

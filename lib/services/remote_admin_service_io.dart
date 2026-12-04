@@ -866,7 +866,7 @@ function renderEpg(){
       +(builtin?'<span class="badge">内置</span>':'')
       +(cur?'<span class="badge">使用中</span>':'')+'</div>'
       +(builtin
-        ? '<div class="meta">每天从央视网获取今天+明天，不走第三方 EPG 站点</div>'
+        ? '<div class="meta">每天从央视网 + 央视频官方接口获取，不走第三方 EPG 站点</div>'
         : '<div class="url">'+esc(it.url)+'</div>')
       +'<div class="acts">'+row1+'</div><div class="acts">'+row2+'</div></div>';
   }

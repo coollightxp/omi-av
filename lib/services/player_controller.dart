@@ -616,7 +616,7 @@ class PlayerController extends ChangeNotifier {
       Timer(const Duration(seconds: 30), () {
         unawaited(probeBuiltinStreams());
       });
-      // 内置节目单：每天从央视网抓「今天 + 明天」，只有真更新过才重解析
+      // 内置节目单：每天从央视网 / 央视频官方接口抓，只有真更新过才重解析
       unawaited(BuiltinEpg.maybeAutoRefresh().then((updated) async {
         if (!updated) return;
         if (sourceManager.currentEpg?.url != BuiltinEpg.localUrl) return;
