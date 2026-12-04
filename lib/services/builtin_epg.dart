@@ -1,10 +1,13 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
+import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../models/epg_program.dart';
 import '../models/epg_source.dart';
 import '../models/playlist_source.dart';
 import 'builtin_catalog.dart';
+import 'xmltv_epg_parser.dart';
 
 /// 内置节目单（央视网 EPG）。
 ///
@@ -30,6 +33,30 @@ class BuiltinEpg {
   static const String _kCache = 'builtin_epg_cache';
   static const String _kAt = 'builtin_epg_at';
   static const String _kDays = 'builtin_epg_interval_days';
+
+  /// 卫视节目单来源。
+  ///
+  /// 央视网 EPG 接口只认 `cctv1…cctv17` 这类央视台号，卫视在内置清单里
+  /// 是央视频的 pid（`ysp-sat-*`），接口一律不提供。这里额外抓一份公开
+  /// XMLTV（epg.pw，覆盖国内省级卫视较全），按**台名**匹配后把节目复制
+  /// 到我们的 tvg-id 下。失败只丢卫视，不影响央视部分的更新。
+  static const String satEpgUrl = 'https://epg.pw/xmltv/epg_CN.xml.gz';
+
+  /// 内置台名 → 公开源台名的别名（没列的按同名精确匹配）。
+  /// 名称不统一时只加这一张表，不改清单。
+  ///
+  /// 注意：公开源里另有「中国教育1台」，但该条目节目数为 0，
+  /// 有节目的是「中国教育一套」，所以映射到后者。
+  static const Map<String, String> _satNameAliases = {
+    '福建东南卫视': '东南卫视',
+    '中国教育电视台1频道': '中国教育一套',
+  };
+
+  static const Map<String, String> _satHeaders = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+        'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36',
+    'Accept': 'application/xml,text/xml,*/*',
+  };
 
   /// 生成后的 XMLTV 文本（没有就返回 null）
   static Future<String?> readCache() async {
@@ -149,7 +176,10 @@ class BuiltinEpg {
       return (false, '央视网节目单接口没有返回数据（网络或接口变动）');
     }
 
-    final xml = _toXmltv(merged, slugs, mirrors);
+    // 央视网接口不含卫视，额外补一份公开 XMLTV 的卫视节目（失败忽略）
+    final satPrograms = await _fetchSatellitePrograms(channels);
+
+    final xml = _toXmltv(merged, slugs, mirrors, channels, satPrograms);
     final count = RegExp(r'<programme\b').allMatches(xml).length;
     if (count < 200) {
       return (false, '只取到 $count 条节目，疑似不完整，保留旧节目单');
@@ -159,8 +189,71 @@ class BuiltinEpg {
     await p.setString(_kCache, xml);
     await p.setInt(_kAt, DateTime.now().millisecondsSinceEpoch);
     lastAutoUpdateError = null;
-    return (true, '已更新 ${merged.length} 个频道 / $count 条节目');
+    final satNote = satPrograms.isEmpty ? '' : ' + ${satPrograms.length} 个卫视';
+    return (true, '已更新 ${merged.length} 个频道$satNote / $count 条节目');
   }
+
+  /// 抓公开 XMLTV，按台名把卫视节目映射到内置清单的 tvg-id。
+  ///
+  /// 只处理 `ysp-sat-*`（卫视）那批；返回「tvg-id → 节目列表」。
+  /// 任何异常都返回空表，绝不连累央视节目单的更新。
+  static Future<Map<String, List<EpgProgram>>> _fetchSatellitePrograms(
+    List<_WebChannel> channels,
+  ) async {
+    final satChannels = channels
+        .where((c) => c.id.toLowerCase().startsWith('ysp-sat-'))
+        .toList();
+    if (satChannels.isEmpty) return const {};
+    try {
+      final resp = await http
+          .get(Uri.parse(satEpgUrl), headers: _satHeaders)
+          .timeout(const Duration(seconds: 40));
+      if (resp.statusCode != 200) {
+        debugPrint('[BuiltinEpg] 卫视节目单 HTTP ${resp.statusCode}');
+        return const {};
+      }
+      // 解压 / 解码 / DOM 解析都在后台 isolate（文件解压后 6MB+）
+      final parsed = await XmltvEpgParser.parseBytesAsync(resp.bodyBytes);
+
+      // 公开源的 display-name → channel id（可能一个 id 有多个写法）
+      // 同名条目有多个时优先选「真的有节目」的那个（源里存在空壳台）
+      final nameToId = <String, String>{};
+      parsed.channelNames.forEach((id, names) {
+        final hasProg = (parsed.programs[id] ?? const []).isNotEmpty;
+        for (final n in names) {
+          final key = _normName(n);
+          final cur = nameToId[key];
+          if (cur == null) {
+            nameToId[key] = id;
+          } else if (hasProg && (parsed.programs[cur] ?? const []).isEmpty) {
+            nameToId[key] = id;
+          }
+        }
+      });
+
+      final out = <String, List<EpgProgram>>{};
+      for (final ch in satChannels) {
+        final alias = _satNameAliases[ch.name] ?? ch.name;
+        final srcId = nameToId[_normName(alias)];
+        if (srcId == null) continue;
+        final list = parsed.programs[srcId];
+        if (list == null || list.isEmpty) continue;
+        out[ch.id] = list;
+      }
+      return out;
+    } catch (e) {
+      debugPrint('[BuiltinEpg] 卫视节目单获取失败: $e');
+      return const {};
+    }
+  }
+
+  /// 台名归一化：去空白、全角括号转半角、小写，用于跨源匹配。
+  static String _normName(String s) => s
+      .replaceAll(RegExp(r'\s+'), '')
+      .replaceAll('（', '(')
+      .replaceAll('）', ')')
+      .replaceAll('－', '-')
+      .toLowerCase();
 
   // ==================== 内部 ====================
 
@@ -209,6 +302,8 @@ class BuiltinEpg {
     Map<String, dynamic> data,
     List<String> slugs,
     List<_WebChannel> mirrors,
+    List<_WebChannel> channels,
+    Map<String, List<EpgProgram>> satPrograms,
   ) {
     final buf = StringBuffer()
       ..writeln('<?xml version="1.0" encoding="UTF-8"?>')
@@ -257,8 +352,32 @@ class BuiltinEpg {
       _writeProgrammes(buf, entry.key, data[entry.value]);
     }
 
+    // 卫视频道：id 直接用内置清单的 tvg-id，播放器精确命中
+    if (satPrograms.isNotEmpty) {
+      for (final ch in channels) {
+        if (!satPrograms.containsKey(ch.id)) continue;
+        buf.writeln('  <channel id="${_esc(ch.id)}">');
+        buf.writeln('    <display-name>${_esc(ch.name)}</display-name>');
+        buf.writeln('  </channel>');
+      }
+      satPrograms.forEach((id, list) => _writeEpgPrograms(buf, id, list));
+    }
+
     buf.writeln('</tv>');
     return buf.toString();
+  }
+
+  /// 写公开源解析出来的节目（[EpgProgram]），时间转回 XMLTV 的 +0800。
+  static void _writeEpgPrograms(
+      StringBuffer buf, String channelId, List<EpgProgram> list) {
+    for (final p in list) {
+      final title = p.title.trim();
+      if (title.isEmpty || !p.endTime.isAfter(p.startTime)) continue;
+      buf.writeln('  <programme start="${_xmltvTimeFromDate(p.startTime)}" '
+          'stop="${_xmltvTimeFromDate(p.endTime)}" channel="${_esc(channelId)}">');
+      buf.writeln('    <title lang="zh">${_esc(title)}</title>');
+      buf.writeln('  </programme>');
+    }
   }
 
   static void _writeProgrammes(StringBuffer buf, String channelId, Object? info) {
@@ -285,6 +404,14 @@ class BuiltinEpg {
     String two(int v) => v.toString().padLeft(2, '0');
     return '${t.year}${two(t.month)}${two(t.day)}'
         '${two(t.hour)}${two(t.minute)}${two(t.second)} +0800';
+  }
+
+  /// DateTime → "20261204183000 +0800"（公开源解析结果统一按国内时间回写）
+  static String _xmltvTimeFromDate(DateTime t) {
+    final u = t.toUtc().add(const Duration(hours: 8));
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${u.year}${two(u.month)}${two(u.day)}'
+        '${two(u.hour)}${two(u.minute)}${two(u.second)} +0800';
   }
 
   /// 台号别名：cctv4 → [CCTV-4, CCTV4]，cctv5plus → [CCTV-5+, CCTV5+,
