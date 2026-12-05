@@ -203,10 +203,14 @@ class _RadioLyricsStageState extends State<RadioLyricsStage> {
         } else if (lyrics.notFound || lyrics.doc == null) {
           body = _Hint(
             icon: Icons.music_off,
-            title: '查无歌词',
-            subtitle: lyrics.currentTrack.isEmpty
-                ? '当前没有可用的曲目信息'
-                : '${lyrics.currentTrack}\n换个台或等下一首再试',
+            title: lyrics.nonMusic ? '该节目暂无歌词' : '查无歌词',
+            subtitle: lyrics.nonMusic
+                ? lyrics.currentTrack.isEmpty
+                    ? '评书 / 小说 / 新闻等节目无歌词'
+                    : '${lyrics.currentTrack}\n评书 / 小说 / 新闻等节目无歌词'
+                : lyrics.currentTrack.isEmpty
+                    ? '当前没有可用的曲目信息'
+                    : '${lyrics.currentTrack}\n换个台或等下一首再试',
           );
         } else {
           final doc = lyrics.doc!;

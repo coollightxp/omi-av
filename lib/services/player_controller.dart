@@ -2173,8 +2173,10 @@ class PlayerController extends ChangeNotifier {
       _radioTracks.clear();
       _lastMediaTitle = '';
       _displayTrack = '';
-      // 歌词数据随台清空（显示意图保留，见 RadioLyrics）
-      RadioLyrics.instance.onChannelChanged(channel.id);
+      // 歌词数据随台清空（显示意图保留，见 RadioLyrics）；台名传过去，
+      // 评书/小说/新闻台整台不查词（v2.4.15）
+      RadioLyrics.instance
+          .onChannelChanged(channel.id, channelName: channel.name);
     }
     // 主动播放（点台/换台/重播同一台）：即使之前按过卡片上的 ❌，
     // 也应该重新出卡片。以前只在「换到另一台」时复位，从列表里点回

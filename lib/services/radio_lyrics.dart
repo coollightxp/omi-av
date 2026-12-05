@@ -125,6 +125,16 @@ class RadioLyrics extends ChangeNotifier {
 
   bool get hasTrack => _raw.isNotEmpty;
 
+  /// 当前台是否应查歌词：台名命中非音乐关键词（评书/小说/新闻等）→
+  /// 整台不查（v2.4.15，云听评书老撞出无用歌词）。台名为空时不拦
+  bool get channelSupportsLyrics =>
+      _channelName.isEmpty || !isNonMusicTitle(_channelName);
+
+  /// 当前展示的是否为「非音乐节目」（面板据此给一句贴切提示，而不是
+  /// 误导成「换个台等下一首」）
+  bool get nonMusic =>
+      !channelSupportsLyrics || (_raw.isNotEmpty && isNonMusicTitle(_raw));
+
   /// 锚点是否已知（中途进台的第一首为 false：不点亮、不滚动）
   bool _hasAnchor = false;
   bool get hasAnchor => _hasAnchor;
@@ -137,12 +147,26 @@ class RadioLyrics extends ChangeNotifier {
 
   int _titleSeen = 0;
   String? _channelId;
+  /// 当前台名（用于按台判定是否非音乐节目，见 [channelSupportsLyrics]）
+  String _channelName = '';
 
   /// 在途请求代际号：切台/切歌后旧响应直接丢弃
   int _gen = 0;
 
-  /// 曲名 → 歌词（null 表示查过了确实没有，避免反复请求）
-  final Map<String, LyricsDoc?> _cache = <String, LyricsDoc?>{};
+  /// 曲名 → 歌词（只缓存「歌名可证实」的成功结果；unverifiedName 的不
+  /// 缓存，源换节点有机会自愈）
+  final Map<String, LyricsDoc> _cache = <String, LyricsDoc>{};
+
+  /// 查无缓存（带时间戳，v2.4.15）：失败/确实查无只记一段时间，到期
+  /// 自愈重试——旧版把 null 永久写进缓存，某次网络抖动三路全超时后，
+  /// 这首歌就永远显示查无（醉清风教训），只能手动重查或重启
+  final Map<String, DateTime> _notFoundCache = <String, DateTime>{};
+  static const Duration _notFoundTtl = Duration(minutes: 10);
+
+  bool _notFoundFresh(String t) {
+    final at = _notFoundCache[t];
+    return at != null && DateTime.now().difference(at) < _notFoundTtl;
+  }
 
   /// 两万条上限的简单保护，防止长时间挂机内存无界
   static const int _cacheLimit = 200;
@@ -170,7 +194,8 @@ class RadioLyrics extends ChangeNotifier {
   }
 
   /// 切台：歌词数据全部作废，**显示意图保留**
-  void onChannelChanged(String channelId) {
+  void onChannelChanged(String channelId, {String channelName = ''}) {
+    _channelName = channelName;
     if (_channelId == channelId) {
       // 同一台重载（换源/重连）不动意图，只把已查结果留着继续用
       return;
@@ -209,6 +234,7 @@ class RadioLyrics extends ChangeNotifier {
     final t = _raw;
     if (t.isEmpty) return;
     _cache.remove(t);
+    _notFoundCache.remove(t); // 手动重查：连查无缓存一起清，强制走网络
     await _ensureFetch();
   }
 
@@ -286,7 +312,10 @@ class RadioLyrics extends ChangeNotifier {
     LyricsDoc? doc;
     if (_cache.containsKey(t)) {
       doc = _cache[t];
+    } else if (_notFoundFresh(t)) {
+      doc = null; // 查无缓存仍新鲜，不发请求
     } else {
+      _notFoundCache.remove(t);
       try {
         doc = await fetchLyrics(t).timeout(const Duration(seconds: 20));
       } catch (e) {
@@ -294,9 +323,19 @@ class RadioLyrics extends ChangeNotifier {
         doc = null;
       }
       if (gen != _pendingGen) return;
-      if (_cache.length >= _cacheLimit) _cache.clear();
-      // 「歌名未证实」不缓存（与 _ensureFetch 同规则）
-      if (doc == null || !doc.unverifiedName) _cache[t] = doc;
+      if (_cache.length >= _cacheLimit) {
+        _cache.clear();
+        _notFoundCache.clear();
+      }
+      // 成功且歌名可证实 → 缓存；查无/失败 → 进查无缓存（与 _ensureFetch 同规则）
+      if (doc != null) {
+        if (!doc.unverifiedName) {
+          _cache[t] = doc;
+          _notFoundCache.remove(t);
+        }
+      } else {
+        _notFoundCache[t] = DateTime.now();
+      }
     }
     if (gen != _pendingGen || _pendingTrack != t) return;
     _pendingDoc = doc;
@@ -532,15 +571,34 @@ class RadioLyrics extends ChangeNotifier {
   Future<void> _ensureFetch() async {
     final t = _raw;
     if (t.isEmpty) return;
-    if (_cache.containsKey(t)) {
-      final cached = _cache[t];
-      _rawDoc = cached;
-      _applyVariant();
-      _notFound = cached == null;
+    // 整台判定为非音乐（评书/小说/新闻等）：不查词，直接走「该节目暂无歌词」
+    if (!channelSupportsLyrics) {
+      _rawDoc = null;
+      _doc = null;
+      _notFound = true;
       _querying = false;
       notifyListeners();
       return;
     }
+    if (_cache.containsKey(t)) {
+      final cached = _cache[t]!;
+      _rawDoc = cached;
+      _applyVariant();
+      _notFound = false;
+      _querying = false;
+      notifyListeners();
+      return;
+    }
+    // 查无缓存仍新鲜：复用，不发请求；过期则清掉重试
+    if (_notFoundFresh(t)) {
+      _rawDoc = null;
+      _doc = null;
+      _notFound = true;
+      _querying = false;
+      notifyListeners();
+      return;
+    }
+    _notFoundCache.remove(t);
     final gen = ++_gen;
     _querying = true;
     _notFound = false;
@@ -560,12 +618,52 @@ class RadioLyrics extends ChangeNotifier {
     _rawDoc = doc;
     _applyVariant();
     _notFound = doc == null;
-    if (_cache.length >= _cacheLimit) _cache.clear();
-    // 「歌名未证实」的结果不缓存（v2.3.61）：LrcAPI 时好时坏，这次
-    // 兜底拿到的可能是按歌手模糊填补的错歌，下次切回重新查——源
-    // 换个节点/时刻就有机会拿到带标签的正确词自愈。查无(null)仍缓存
-    if (doc == null || !doc.unverifiedName) _cache[t] = doc;
+    if (_cache.length >= _cacheLimit) {
+      _cache.clear();
+      _notFoundCache.clear();
+    }
+    // 成功且歌名可证实 → 缓存；查无/失败 → 进查无缓存（10 分钟后自愈）。
+    // 「歌名未证实」不缓存（v2.3.61）：LrcAPI 时好时坏，源换节点可能拿到
+    // 带标签的正确词自愈
+    if (doc != null) {
+      if (!doc.unverifiedName) {
+        _cache[t] = doc;
+        _notFoundCache.remove(t);
+      }
+    } else {
+      _notFoundCache[t] = DateTime.now();
+    }
     notifyListeners();
+  }
+
+  // ==================== 非音乐节目识别（v2.4.15） ====================
+  //
+  // 电台 ICY 推来的不一定是歌名：评书/小说/新闻台推的是书名、回目、
+  // 节目名。旧版无脑当歌名去词源查，模糊匹配老撞出同名影视插曲或
+  // LrcAPI 的广告壳（实测「三国演义」返回《滚滚长江东逝水》、带 artist
+  // 查返回「酷狗音乐 就是歌多」），全是无用歌词。查询前先把明显的
+  // 非音乐标题拦掉。
+
+  /// 非音乐关键词：命中即认为不是歌曲。**故意不含「音乐/广播/之声」**——
+  /// 大量合法音乐台名叫「XX 音乐广播」「XX 之声」，拦了会误伤；只拦
+  /// 明确指向非音乐节目的词
+  static final RegExp _nonMusicKeywordRe = RegExp(
+    r'(评书|小说|有声书?|有声小说|广播剧|故事会|讲座|讲坛|新闻|联播|'
+    r'播报|早高峰|晚高峰|路况|天气预报|财经|股市|评书场)',
+  );
+
+  /// 回目/章节形态：第X回/集/期/章/讲/场/部/卷/篇（X 支持中文数字、
+  /// 阿拉伯数字）——评书/小说回目标题的强特征
+  static final RegExp _episodeMarkRe = RegExp(
+    r'第[一二三四五六七八九十百千零〇\d]+[回集期章讲场部卷篇]',
+  );
+
+  /// [rawTitle] 是否为非音乐节目（不查词）。在「歌手 - 歌名」整串上检测，
+  /// 关键词/回目形态命中任一即拦截。供 [fetchLyrics] 与按台判定共用
+  static bool isNonMusicTitle(String rawTitle) {
+    if (rawTitle.isEmpty) return false;
+    final s = rawTitle.toLowerCase();
+    return _nonMusicKeywordRe.hasMatch(s) || _episodeMarkRe.hasMatch(s);
   }
 
   /// 曲名 → 歌词（供测试/调试直接调用）
@@ -581,6 +679,9 @@ class RadioLyrics extends ChangeNotifier {
   /// 名/歌手**左右互换**再查一轮（[G.E.M.《句号》那次就是拆分错位
   /// 导致的同歌手错歌]）。
   static Future<LyricsDoc?> fetchLyrics(String rawTitle) async {
+    // 非音乐节目（评书/小说/新闻等）：曲名不是歌名，拿去词源模糊匹配
+    // 只会撞出同名影视插曲或广告壳，直接不查（v2.4.15）
+    if (isNonMusicTitle(rawTitle)) return null;
     final icy = parseIcyTitle(rawTitle);
     if (icy.track.isEmpty) return null;
 
@@ -940,6 +1041,28 @@ class RadioLyrics extends ChangeNotifier {
       r'吉他|贝斯|貝斯|键盘|鼓|和声|和聲|弦乐|弦樂|监制|監製|统筹|統籌|出品|发行|'
       r'發行|OP|SP|出版|MV|和音|配唱|录音室|錄音室)\s*[：:]');
 
+  /// LrcAPI 坏窗口/占位响应识别（v2.4.15）：公共实例查不到时常返回
+  /// 「酷狗音乐 就是歌多」「暂无歌词」之类的一行广告壳——parseLrc 能
+  /// 解出一行文本，旧版就当歌词收下了（评书台重灾区：标题一查就中）
+  static final RegExp _junkLrcRe = RegExp(
+    r'(酷狗音乐|就是歌多|暂无歌词|暂无歌词数据|歌词加载中|加载失败|'
+    r'此歌曲为?(纯音乐|伴奏)|该歌曲暂无歌词|歌词正在加载|暂无数据|'
+    r'请支持正版|纯音乐请欣赏)',
+    caseSensitive: false,
+  );
+
+  static bool _isJunkLrc(String body, List<LyricsLine> lines) {
+    if (lines.isEmpty) return false;
+    // 只有一行且命中广告词 → 广告壳
+    if (lines.length == 1 && _junkLrcRe.hasMatch(lines.first.text)) return true;
+    // 整段去空白后极短且命中广告词 → 空壳
+    final flat = body.replaceAll(RegExp(r'\s'), '');
+    if (flat.isNotEmpty && flat.length <= 24 && _junkLrcRe.hasMatch(flat)) {
+      return true;
+    }
+    return false;
+  }
+
   static Future<LyricsDoc?> _fetchFromLrcApi(IcyTitle icy) async {
     // 「歌名未证实」结果的最后兜底位：查询梯子上任何一级拿到**可证实**
     // （标签/条目歌名与请求名对得上）的结果立即返回；只有整条梯子全
@@ -1067,6 +1190,8 @@ class RadioLyrics extends ChangeNotifier {
       // 解析失败 = 普通文本/LRC，继续
     }
     final lines = parseLrc(body);
+    // 广告壳/空壳（「酷狗音乐 就是歌多」等）直接判查无，别当歌词收下
+    if (_isJunkLrc(body, lines)) return null;
     // 首行「歌名 - 歌手」自报家门提取（词库条目常见形态）
     String? firstTitle;
     String? firstArtist;
@@ -1118,6 +1243,7 @@ class RadioLyrics extends ChangeNotifier {
         plain.add(LyricsLine(Duration.zero, t));
       }
       if (plain.isEmpty) return null;
+      if (_isJunkLrc(text, plain)) return null;
       return LyricsDoc(
           title: title,
           artist: artist,

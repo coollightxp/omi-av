@@ -596,8 +596,15 @@ class BottomProgramPanelState extends State<BottomProgramPanel> {
           RadioLyrics.instance.visible
               ? Icons.lyrics
               : Icons.lyrics_outlined,
-          RadioLyrics.instance.visible ? '关闭歌词' : '歌词',
-          RadioLyrics.instance.hasTrack ? widget.onToggleLyrics : null,
+          RadioLyrics.instance.visible
+              ? '关闭歌词'
+              : (RadioLyrics.instance.channelSupportsLyrics
+                  ? '歌词'
+                  : '歌词（本台无）'),
+          (RadioLyrics.instance.hasTrack &&
+                  RadioLyrics.instance.channelSupportsLyrics)
+              ? widget.onToggleLyrics
+              : null,
         ),
     ];
     _actions = actions;
