@@ -68,6 +68,18 @@ class BuiltinEpg {
   /// 设置页用它把真实原因显示出来
   static String? lastAutoUpdateError;
 
+  /// 距上次抓取跨了几个自然日（按年月日，不是 24 小时滚动窗口）。
+  ///
+  /// 关键区别：昨天 22:00 抓的、今天 08:00 打开，`difference(at).inDays`
+  /// 算的是 10 小时 = 0 天，会误判「还新鲜」而不刷新；按自然日算跨了 1 天，
+  /// 才能在每天第一次打开时拉一次新节目单。同一天内再打开返回 0，不重复拉。
+  static int _daysSinceFetch(DateTime at) {
+    final now = DateTime.now();
+    final a = DateTime(at.year, at.month, at.day);
+    final b = DateTime(now.year, now.month, now.day);
+    return b.difference(a).inDays;
+  }
+
   /// 到期就后台刷一次（启动时调，失败静默）。
   /// 返回是否真的更新了数据——只有更新过才需要让界面重解析。
   static Future<bool> maybeAutoRefresh() async {
@@ -75,9 +87,7 @@ class BuiltinEpg {
     if (days <= 0) return false;
     final at = await fetchedAt();
     final xml = await readCache();
-    if (xml != null &&
-        at != null &&
-        DateTime.now().difference(at).inDays < days) {
+    if (xml != null && at != null && _daysSinceFetch(at) < days) {
       return false;
     }
     final (ok, msg) = await refresh();
@@ -92,10 +102,7 @@ class BuiltinEpg {
       final days = await intervalDays();
       final at = await fetchedAt();
       final xml = await readCache();
-      if (xml != null &&
-          days > 0 &&
-          at != null &&
-          DateTime.now().difference(at).inDays < days) {
+      if (xml != null && days > 0 && at != null && _daysSinceFetch(at) < days) {
         return (true, '当前节目单已是最新');
       }
     }

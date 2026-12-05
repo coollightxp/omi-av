@@ -38,7 +38,6 @@ class SourceManager {
   // 缓存 key = omi_epg_cache_${epgId} / omi_epg_cache_time_${epgId}
   static String _cacheKey(String id) => 'omi_epg_cache_$id';
   static String _cacheTimeKey(String id) => 'omi_epg_cache_time_$id';
-  static const Duration _epgCacheTtl = Duration(hours: 24);
 
   List<PlaylistSource> _playlists = [];
   List<EpgSource> _epgs = [];
@@ -1076,10 +1075,17 @@ class SourceManager {
     await _saveEpgs();
   }
 
+  /// 缓存时间戳是否就是今天（按自然日，不是 24h 滚动窗口）。
+  static bool _isToday(int ms) {
+    final at = DateTime.fromMillisecondsSinceEpoch(ms);
+    final now = DateTime.now();
+    return at.year == now.year && at.month == now.month && at.day == now.day;
+  }
+
   /// 加载并解析当前 EPG 数据。
-  /// - 24h 内已拉取过同一 EPG 源 → 直接读 SharedPreferences 缓存，
+  /// - 今天已拉取过同一 EPG 源（按自然日）→ 直接读 SharedPreferences 缓存，
   ///   跳过联网；
-  /// - 超过 24h → 联网拉取，成功后更新缓存；
+  /// - 缓存是昨天或更早的（每天第一次打开）→ 联网拉取，成功后更新缓存；
   /// - 联网失败但有旧缓存 → fallback 到缓存（断网时也能看到节目单）
   Future<Map<String, List<EpgProgram>>> loadEpg() async {
     final source = currentEpg;
@@ -1096,11 +1102,11 @@ class SourceManager {
 
     final prefs = await SharedPreferences.getInstance();
 
-    // 1. 读缓存：如果还在有效期内直接用
+    // 1. 读缓存：今天已经拉过就直接用（按自然日，不是 24h 滚动窗口）。
+    //    这样每天第一次打开会重新拉一次，同一天内再打开用缓存，
+    //    不会一天里重复下载同一个外置节目单。
     final cacheTimeMs = prefs.getInt(_cacheTimeKey(source.id));
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
-    if (cacheTimeMs != null &&
-        nowMs - cacheTimeMs < _epgCacheTtl.inMilliseconds) {
+    if (cacheTimeMs != null && _isToday(cacheTimeMs)) {
       final cacheStr = prefs.getString(_cacheKey(source.id));
       if (cacheStr != null && cacheStr.isNotEmpty) {
         try {
