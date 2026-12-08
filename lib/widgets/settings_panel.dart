@@ -2972,6 +2972,28 @@ class _SystemSettingsTab extends StatelessWidget {
                 activeColor: Colors.blueAccent,
               ),
             ),
+            // 网页渲染兼容模式：老盒子（Android 9 / 32 位定制固件）
+            // 混合合成会整块黑屏，切到传统视图绕过
+            ListTile(
+              leading: Icon(Icons.bug_report_outlined,
+                  color: s.webLegacyRender
+                      ? Colors.orangeAccent
+                      : Colors.white54),
+              title: const Text('网页渲染兼容模式',
+                  style: TextStyle(color: Colors.white, fontSize: 15)),
+              subtitle: Text(
+                s.webLegacyRender
+                    ? '已开启：传统视图。网页直播黑屏时用这个；切换后需重新进入频道生效'
+                    : '已关闭：混合合成（默认，性能更好）。网页直播整块黑屏时打开试试',
+                style: const TextStyle(color: Colors.white54, fontSize: 12),
+              ),
+              trailing: Switch(
+                value: s.webLegacyRender,
+                onChanged: (v) =>
+                    controller.updateSettings(s.copyWith(webLegacyRender: v)),
+                activeColor: Colors.blueAccent,
+              ),
+            ),
             // 失败自动重载：网页卡死重载 + 直播流播放失败自动重试，共用次数
             ListTile(
               leading: Icon(Icons.refresh,

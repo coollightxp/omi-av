@@ -469,7 +469,10 @@ class PlayerController extends ChangeNotifier {
   /// 电视端（[isTv]）在前台一律常亮；手机/桌面仍按播放状态走，
   /// 避免手机听电台时白耗电。
   void _syncWakelock({bool playing = false}) {
-    if (playing || _isTv) {
+    // 网页直播也算常亮：网页黑屏/未起播时状态一直不是 playing，
+    // 而定制固件（无 Leanback 特性）又常常识别不成 TV，两条都不满足
+    // 就会关掉常亮，屏幕被系统屏保慢慢压暗，诊断提示也一起看不见。
+    if (playing || _isTv || _webPageActive) {
       unawaited(WakelockPlus.enable().catchError((_) {}));
     } else {
       unawaited(WakelockPlus.disable().catchError((_) {}));
@@ -1257,6 +1260,7 @@ class PlayerController extends ChangeNotifier {
         'retryTimes': s.retryTimes,
         'castEndWaitSeconds': s.castEndWaitSeconds,
         'webEnabled': s.webEnabled,
+        'webLegacyRender': s.webLegacyRender,
         'startFullscreen': s.startFullscreen,
         'launchAtStartup': s.launchAtStartup,
         'uiScale': s.uiScale,
@@ -1392,6 +1396,8 @@ class PlayerController extends ChangeNotifier {
       final autoPlayNext = rb('autoPlayNext') ?? cur.autoPlayNext;
       final autoReloadStall = rb('autoReloadStall') ?? cur.autoReloadStall;
       final webEnabled = rb('webEnabled') ?? cur.webEnabled;
+      final webLegacyRender =
+          rb('webLegacyRender') ?? cur.webLegacyRender;
       final webNative =
           rb('showWebNativeToggle') ?? cur.showWebNativeToggle;
       final hideUnavailable =
@@ -1482,6 +1488,7 @@ class PlayerController extends ChangeNotifier {
           autoPlayNext != _settings.autoPlayNext ||
           autoReloadStall != _settings.autoReloadStall ||
           webEnabled != _settings.webEnabled ||
+          webLegacyRender != _settings.webLegacyRender ||
           webNative != _settings.showWebNativeToggle ||
           hideUnavailable != _settings.hideUnavailableChannels ||
           reservationRecord != _settings.reservationRecord ||
@@ -1511,6 +1518,7 @@ class PlayerController extends ChangeNotifier {
           autoPlayNext: autoPlayNext,
           autoReloadStall: autoReloadStall,
           webEnabled: webEnabled,
+          webLegacyRender: webLegacyRender,
           showWebNativeToggle: webNative,
           hideUnavailableChannels: hideUnavailable,
           reservationRecord: reservationRecord,
@@ -2279,6 +2287,7 @@ class PlayerController extends ChangeNotifier {
     _webPageActive = false;
     _webPageForeground = false;
     _webCaptureUnsupported = false;
+    _syncWakelock();
     _currentChannel = channel;
     _sourceIndex = 0;
     // 立刻进 loading：换台到真正起播之间要建内核/等网络，这段空档
@@ -2637,6 +2646,7 @@ class PlayerController extends ChangeNotifier {
       _webPageForeground = false;
       _webPlaying = false;
       _webFramesReady = false;
+      _syncWakelock();
       notifyListeners();
     } else {
       await launchExternal(channel.webPageUrl);
@@ -2659,6 +2669,7 @@ class PlayerController extends ChangeNotifier {
     _webPageForeground = false;
     _webPlaying = false;
     _webFramesReady = false;
+    _syncWakelock();
     WinHotkeys().setCursorHide(false);
     WinHotkeys().setWebForward(false);
     notifyListeners();
@@ -4547,6 +4558,7 @@ class PlayerController extends ChangeNotifier {
   static const _kUiScaleAuto = 'settings_ui_scale_auto';
   static const _kRemoteAdmin = 'settings_remote_admin';
   static const _kWebEnabled = 'settings_web_enabled';
+  static const _kWebLegacyRender = 'settings_web_legacy_render';
   static const _kAutoReloadStall = 'settings_auto_reload_stall';
   static const _kRetryTimes = 'settings_retry_times';
   static const _kCastEndWait = 'settings_cast_end_wait_seconds';
@@ -4598,6 +4610,7 @@ class PlayerController extends ChangeNotifier {
         uiScaleAuto: p.getBool(_kUiScaleAuto) ?? true,
         remoteAdminEnabled: p.getBool(_kRemoteAdmin) ?? true,
         webEnabled: p.getBool(_kWebEnabled) ?? true,
+        webLegacyRender: p.getBool(_kWebLegacyRender) ?? false,
         autoReloadStall: p.getBool(_kAutoReloadStall) ?? true,
         retryTimes: p.getInt(_kRetryTimes) ?? 3,
         castEndWaitSeconds: _normalizeCastWait(p.getInt(_kCastEndWait) ?? 0),
@@ -4736,6 +4749,7 @@ class PlayerController extends ChangeNotifier {
       await putBool(_kUiScaleAuto, _settings.uiScaleAuto);
       await putBool(_kRemoteAdmin, _settings.remoteAdminEnabled);
       await putBool(_kWebEnabled, _settings.webEnabled);
+      await putBool(_kWebLegacyRender, _settings.webLegacyRender);
       await putBool(_kAutoReloadStall, _settings.autoReloadStall);
       await putInt(_kRetryTimes, _settings.retryTimes);
       await putInt(_kCastEndWait, _settings.castEndWaitSeconds);

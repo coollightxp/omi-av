@@ -58,6 +58,13 @@ class PlayerSettings {
   /// （webview:// 源）不可用——用于不支持 WebView2 的系统避免退出崩溃
   final bool webEnabled;
 
+  /// 网页渲染兼容模式（默认关 = 混合合成 Hybrid Composition）。
+  ///
+  /// 部分老盒子（Android 9 / 32 位定制固件）在混合合成下 WebView 整块黑屏：
+  /// 页面已加载但没有任何内容。打开后改用传统 Virtual Display 视图，
+  /// 用一点性能换兼容；切换后重新进入网页频道生效。
+  final bool webLegacyRender;
+
   /// 失败自动重载（默认开）：网页频道播放位置连续 24 秒不推进时自动重载；
   /// 内置播放器起播/播放失败时自动重试当前频道。重试次数由
   /// [retryTimes] 决定，次数用尽仍失败则提示链接失效
@@ -156,6 +163,7 @@ class PlayerSettings {
     this.uiScaleAuto = true,
     this.remoteAdminEnabled = true,
     this.webEnabled = true,
+    this.webLegacyRender = false,
     this.autoReloadStall = true,
     this.retryTimes = 3,
     this.castEndWaitSeconds = 0,
@@ -193,6 +201,7 @@ class PlayerSettings {
     bool? uiScaleAuto,
     bool? remoteAdminEnabled,
     bool? webEnabled,
+    bool? webLegacyRender,
     bool? autoReloadStall,
     int? retryTimes,
     int? castEndWaitSeconds,
@@ -230,6 +239,7 @@ class PlayerSettings {
       uiScaleAuto: uiScaleAuto ?? this.uiScaleAuto,
       remoteAdminEnabled: remoteAdminEnabled ?? this.remoteAdminEnabled,
       webEnabled: webEnabled ?? this.webEnabled,
+      webLegacyRender: webLegacyRender ?? this.webLegacyRender,
       autoReloadStall: autoReloadStall ?? this.autoReloadStall,
       retryTimes: retryTimes ?? this.retryTimes,
       castEndWaitSeconds: castEndWaitSeconds ?? this.castEndWaitSeconds,

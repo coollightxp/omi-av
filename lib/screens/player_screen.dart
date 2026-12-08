@@ -4844,6 +4844,33 @@ class _WebChannelOverlayState extends State<_WebChannelOverlay> {
 
   /// 网页自身播放器起播：默认无嗅探时立即推前台网页全屏；
   /// 仅兜底重载带嗅探时才再给 6 秒确认是否存在可直连直播主流，
+  /// WebView 内核版本只探一次
+  bool _webViewVersionChecked = false;
+
+  /// 探系统 WebView 内核版本（取 UA 里的 Chrome/xx）。
+  ///
+  /// 网页直播放不出来时，版本是最常见的根因之一：低于 75 的旧内核
+  /// 基本跑不动主流站点播放器。这里只做「告知」，不擅自换内核——
+  /// 换 X5 需要单独接腾讯 TBS SDK，不是切个开关的事。
+  Future<void> _detectWebViewVersion(InAppWebViewController c) async {
+    if (_webViewVersionChecked) return;
+    _webViewVersionChecked = true;
+    try {
+      final ua = await c.evaluateJavascript(source: 'navigator.userAgent');
+      final m = RegExp(r'Chrome/(\d+)').firstMatch('${ua ?? ''}');
+      final v = m == null ? null : int.tryParse(m.group(1)!);
+      WebDiag.log('wv_ver', 'v=${v ?? '?'}');
+      if (v != null && v < 75) {
+        OsdBus.show(
+          '系统 WebView 版本 $v 过低，网页直播可能黑屏',
+          icon: Icons.warning_amber_rounded,
+        );
+      }
+    } catch (_) {
+      // UA 取不到就算了，不影响播放流程
+    }
+  }
+
   /// 确认不到就网页全屏（加密 MSE 页）。只安排一次。
   void _markWebPlayReady() {
     if (_webPlayReady || _sniffDone) return;
@@ -8071,6 +8098,11 @@ class _WebChannelOverlayState extends State<_WebChannelOverlay> {
 
   @override
   Widget build(BuildContext context) {
+    // 部分老盒子（Android 9 / 32 位定制固件）在混合合成下 WebView
+    // 会整块黑屏（页面已加载但没有任何内容）。设置里可切到传统
+    // Virtual Display 视图；默认仍是混合合成。
+    final legacyRender =
+        context.read<PlayerController>().settings.webLegacyRender;
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -8111,6 +8143,9 @@ class _WebChannelOverlayState extends State<_WebChannelOverlay> {
               ),
           ]),
           initialSettings: InAppWebViewSettings(
+            // 老盒子兼容：false = 传统 Virtual Display 视图
+            // （混合合成在部分 Android 9 定制固件上整块黑屏）
+            useHybridComposition: !legacyRender,
             // 网页播放器（如央视频）自动开播，无需用户先点击网页
             mediaPlaybackRequiresUserGesture: false,
             supportZoom: false,
@@ -8126,6 +8161,10 @@ class _WebChannelOverlayState extends State<_WebChannelOverlay> {
           ),
           onWebViewCreated: (controller) async {
             _webController = controller;
+            // 进入网页频道先探一次系统 WebView 内核版本（UA 里的
+            // Chrome/xx 就是 WebView 版本），过低直接提示，避免用户
+            // 对着黑屏猜原因
+            _detectWebViewVersion(controller);
             // 内置播放失败回退过、或用户手动选择网页观看的页面，
             // 本次运行不再尝试自动接管（起播即推网页前台）
             _sniffAbandoned = context
