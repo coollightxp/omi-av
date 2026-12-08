@@ -1261,6 +1261,7 @@ class PlayerController extends ChangeNotifier {
         'castEndWaitSeconds': s.castEndWaitSeconds,
         'webEnabled': s.webEnabled,
         'webLegacyRender': s.webLegacyRender,
+        'webHardwareAcceleration': s.webHardwareAcceleration,
         'startFullscreen': s.startFullscreen,
         'launchAtStartup': s.launchAtStartup,
         'uiScale': s.uiScale,
@@ -1398,6 +1399,8 @@ class PlayerController extends ChangeNotifier {
       final webEnabled = rb('webEnabled') ?? cur.webEnabled;
       final webLegacyRender =
           rb('webLegacyRender') ?? cur.webLegacyRender;
+      final webHardwareAcceleration =
+          rb('webHardwareAcceleration') ?? cur.webHardwareAcceleration;
       final webNative =
           rb('showWebNativeToggle') ?? cur.showWebNativeToggle;
       final hideUnavailable =
@@ -1489,6 +1492,7 @@ class PlayerController extends ChangeNotifier {
           autoReloadStall != _settings.autoReloadStall ||
           webEnabled != _settings.webEnabled ||
           webLegacyRender != _settings.webLegacyRender ||
+          webHardwareAcceleration != _settings.webHardwareAcceleration ||
           webNative != _settings.showWebNativeToggle ||
           hideUnavailable != _settings.hideUnavailableChannels ||
           reservationRecord != _settings.reservationRecord ||
@@ -1519,6 +1523,7 @@ class PlayerController extends ChangeNotifier {
           autoReloadStall: autoReloadStall,
           webEnabled: webEnabled,
           webLegacyRender: webLegacyRender,
+          webHardwareAcceleration: webHardwareAcceleration,
           showWebNativeToggle: webNative,
           hideUnavailableChannels: hideUnavailable,
           reservationRecord: reservationRecord,
@@ -4559,6 +4564,7 @@ class PlayerController extends ChangeNotifier {
   static const _kRemoteAdmin = 'settings_remote_admin';
   static const _kWebEnabled = 'settings_web_enabled';
   static const _kWebLegacyRender = 'settings_web_legacy_render';
+  static const _kWebHardwareAccel = 'settings_web_hardware_accel';
   static const _kAutoReloadStall = 'settings_auto_reload_stall';
   static const _kRetryTimes = 'settings_retry_times';
   static const _kCastEndWait = 'settings_cast_end_wait_seconds';
@@ -4611,6 +4617,7 @@ class PlayerController extends ChangeNotifier {
         remoteAdminEnabled: p.getBool(_kRemoteAdmin) ?? true,
         webEnabled: p.getBool(_kWebEnabled) ?? true,
         webLegacyRender: p.getBool(_kWebLegacyRender) ?? false,
+        webHardwareAcceleration: p.getBool(_kWebHardwareAccel) ?? true,
         autoReloadStall: p.getBool(_kAutoReloadStall) ?? true,
         retryTimes: p.getInt(_kRetryTimes) ?? 3,
         castEndWaitSeconds: _normalizeCastWait(p.getInt(_kCastEndWait) ?? 0),
@@ -4750,6 +4757,7 @@ class PlayerController extends ChangeNotifier {
       await putBool(_kRemoteAdmin, _settings.remoteAdminEnabled);
       await putBool(_kWebEnabled, _settings.webEnabled);
       await putBool(_kWebLegacyRender, _settings.webLegacyRender);
+      await putBool(_kWebHardwareAccel, _settings.webHardwareAcceleration);
       await putBool(_kAutoReloadStall, _settings.autoReloadStall);
       await putInt(_kRetryTimes, _settings.retryTimes);
       await putInt(_kCastEndWait, _settings.castEndWaitSeconds);

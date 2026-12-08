@@ -65,6 +65,12 @@ class PlayerSettings {
   /// 用一点性能换兼容；切换后重新进入网页频道生效。
   final bool webLegacyRender;
 
+  /// 网页硬件加速（默认开，仅 Android 生效）：对应 WebView 的
+  /// `hardwareAcceleration`。个别老设备/驱动异常时网页画面会撕裂、绿屏、
+  /// 黑块，关掉改用软件渲染可绕过；切换后重新进入网页频道生效。
+  /// Windows(WebView2)/iOS(WKWebView) 不吃这个参数。
+  final bool webHardwareAcceleration;
+
   /// 失败自动重载（默认开）：网页频道播放位置连续 24 秒不推进时自动重载；
   /// 内置播放器起播/播放失败时自动重试当前频道。重试次数由
   /// [retryTimes] 决定，次数用尽仍失败则提示链接失效
@@ -164,6 +170,7 @@ class PlayerSettings {
     this.remoteAdminEnabled = true,
     this.webEnabled = true,
     this.webLegacyRender = false,
+    this.webHardwareAcceleration = true,
     this.autoReloadStall = true,
     this.retryTimes = 3,
     this.castEndWaitSeconds = 0,
@@ -202,6 +209,7 @@ class PlayerSettings {
     bool? remoteAdminEnabled,
     bool? webEnabled,
     bool? webLegacyRender,
+    bool? webHardwareAcceleration,
     bool? autoReloadStall,
     int? retryTimes,
     int? castEndWaitSeconds,
@@ -240,6 +248,8 @@ class PlayerSettings {
       remoteAdminEnabled: remoteAdminEnabled ?? this.remoteAdminEnabled,
       webEnabled: webEnabled ?? this.webEnabled,
       webLegacyRender: webLegacyRender ?? this.webLegacyRender,
+      webHardwareAcceleration:
+          webHardwareAcceleration ?? this.webHardwareAcceleration,
       autoReloadStall: autoReloadStall ?? this.autoReloadStall,
       retryTimes: retryTimes ?? this.retryTimes,
       castEndWaitSeconds: castEndWaitSeconds ?? this.castEndWaitSeconds,

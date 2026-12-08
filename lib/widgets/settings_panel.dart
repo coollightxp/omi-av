@@ -2994,6 +2994,28 @@ class _SystemSettingsTab extends StatelessWidget {
                 activeColor: Colors.blueAccent,
               ),
             ),
+            // 网页硬件加速（仅 Android 生效）：老设备/驱动异常时关掉，
+            // 用软件渲染绕过画面撕裂/绿屏/黑块
+            ListTile(
+              leading: Icon(Icons.memory,
+                  color: s.webHardwareAcceleration
+                      ? Colors.white54
+                      : Colors.orangeAccent),
+              title: const Text('网页硬件加速',
+                  style: TextStyle(color: Colors.white, fontSize: 15)),
+              subtitle: Text(
+                s.webHardwareAcceleration
+                    ? '已开启（默认，性能更好，仅 Android 生效）。网页画面撕裂/绿屏/黑块时可关掉试试'
+                    : '已关闭：软件渲染（仅 Android 生效）。切换后需重新进入频道',
+                style: const TextStyle(color: Colors.white54, fontSize: 12),
+              ),
+              trailing: Switch(
+                value: s.webHardwareAcceleration,
+                onChanged: (v) => controller.updateSettings(
+                    s.copyWith(webHardwareAcceleration: v)),
+                activeColor: Colors.blueAccent,
+              ),
+            ),
             // 失败自动重载：网页卡死重载 + 直播流播放失败自动重试，共用次数
             ListTile(
               leading: Icon(Icons.refresh,

@@ -8103,6 +8103,8 @@ class _WebChannelOverlayState extends State<_WebChannelOverlay> {
     // Virtual Display 视图；默认仍是混合合成。
     final legacyRender =
         context.read<PlayerController>().settings.webLegacyRender;
+    final hardwareAccel =
+        context.read<PlayerController>().settings.webHardwareAcceleration;
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -8146,6 +8148,9 @@ class _WebChannelOverlayState extends State<_WebChannelOverlay> {
             // 老盒子兼容：false = 传统 Virtual Display 视图
             // （混合合成在部分 Android 9 定制固件上整块黑屏）
             useHybridComposition: !legacyRender,
+            // 硬件加速开关（仅 Android 生效）：老设备/驱动异常时关掉
+            // 改用软件渲染，绕过画面撕裂/绿屏/黑块
+            hardwareAcceleration: hardwareAccel,
             // 网页播放器（如央视频）自动开播，无需用户先点击网页
             mediaPlaybackRequiresUserGesture: false,
             supportZoom: false,
