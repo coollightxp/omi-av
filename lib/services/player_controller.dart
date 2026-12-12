@@ -3202,11 +3202,17 @@ class PlayerController extends ChangeNotifier {
         streamUrl = proxied;
       }
     }
-    // 投屏 HLS 起播的同时探一次源（不阻塞起播）：DLNA 只带裸地址，
-    // 以前失败只有一句"初始化超时"，分不清是源已失效、被防盗链拦下，
-    // 还是本机根本连不上这台服务器。预检把真实原因落进 CastLog
+    // 投屏 HLS 先探一次源（顺带矫正，见 [_preflightCastHls]）：
+    // 这类源常按 UA 区别对待来访者，浏览器 UA 拿到的是网页而不是清单，
+    // 内核因此报 invalid or unsupported media（日志实测：云初令 · NewBox）
     if (_isCasting && isHls) {
-      unawaited(_diagCastSource(streamUrl, headers));
+      final fix = await _preflightCastHls(streamUrl, headers);
+      if (fix != null) {
+        if (fix.url.isNotEmpty && fix.url != streamUrl) streamUrl = fix.url;
+        if (fix.ua.isNotEmpty) headers['User-Agent'] = fix.ua;
+      }
+      // 预检期间用户已切台/结束投屏：本代作废
+      if (gen != _playGeneration) return;
     }
     final path = (Uri.tryParse(streamUrl)?.path ?? '').toLowerCase();
     final segName = path.split('/').isEmpty ? '' : path.split('/').last;
@@ -3407,42 +3413,97 @@ class PlayerController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 投屏源预检（仅诊断）：拉头一小段，记录 HTTP 状态与清单开头。
-  /// 只在投屏 HLS 起播时并行调用，不参与起播判定、不阻塞播放器
-  Future<void> _diagCastSource(String url, Map<String, String> headers) async {
-    final uri = Uri.tryParse(url);
-    if (uri == null || !(uri.isScheme('http') || uri.isScheme('https'))) return;
+  /// 投屏 HLS 源预检 + 自动矫正（在起播前调用，最多几个小请求）。
+  ///
+  /// 日志实测（云初令 · NewBox 线路二，host=111.170.141.203）：投过来的
+  /// m3u8 用浏览器 UA 请求，源站返回 `200 text/plain` 的网页（`<pre>` 开头），
+  /// 不是 #EXTM3U 清单，内核因此报 invalid or unsupported media。
+  /// 这类源按 UA 区分来访者：浏览器给网页，播放器才给清单。
+  ///
+  /// 处理顺序：原样请求 → 换播放器 UA（okhttp / stagefright）→ 从返回的
+  /// 网页里挖真实流地址。拿到清单就把对应 UA 透传给内核；都拿不到就明确
+  /// 提示换源，而不是黑屏等 45 秒超时。
+  Future<({String url, String ua})?> _preflightCastHls(
+      String url, Map<String, String> headers) async {
+    final host = Uri.tryParse(url)?.host ?? '';
+    final baseUa = headers['User-Agent'] ?? '';
+    // 源已声明 UA（URL 后缀解析出来的）就按它来，不擅自替换
+    final tries = <String>[
+      baseUa,
+      if (baseUa.isEmpty) ...[
+        'okhttp/3.14.9',
+        'stagefright/1.2 (Linux;Android 10)',
+      ],
+    ];
+    final mediaRe = RegExp(
+        "https?://[^\\s\"'<>\\\\]+?\\.(?:m3u8|mp4|flv)(?:\\?[^\\s\"'<>\\\\]*)?");
+    var lastBody = '';
+    for (final ua in tries) {
+      String body;
+      try {
+        final r = await _castFetch(url, ua, headers);
+        body = r.body;
+        lastBody = body;
+        final t = body.trimLeft();
+        CastLog.write('cast preflight ua=${ua.isEmpty ? '(default)' : ua} '
+            'code=${r.code} ct=${r.ct} host=$host head='
+            '${t.substring(0, t.length.clamp(0, 100)).replaceAll('\r', ' ').replaceAll('\n', ' ')}');
+        if (r.code >= 400) {
+          OsdBus.show('投屏源返回 ${r.code}，可能被源站防盗链拦截',
+              icon: Icons.error_outline);
+          return null;
+        }
+        if (t.startsWith('#EXTM3U')) {
+          // 拿到真清单：若是靠换 UA 拿到的，把这个 UA 交给播放内核
+          return ua == baseUa ? null : (url: '', ua: ua);
+        }
+        // 返回的是网页：试着把真实流地址挖出来直接播
+        final m = mediaRe.firstMatch(body);
+        if (m != null) {
+          final found = m.group(0)!;
+          CastLog.write('cast html resolved: '
+              '${found.substring(0, found.length.clamp(0, 200))}');
+          OsdBus.show('源站返回的是网页，已解析出真实地址重试', icon: Icons.link);
+          return (url: found, ua: ua == baseUa ? '' : ua);
+        }
+      } catch (e) {
+        CastLog.write('cast preflight FAILED host=$host ua=$ua: $e');
+        if (ua == tries.last) {
+          OsdBus.show('投屏源连不上：$host', icon: Icons.error_outline);
+        }
+        continue;
+      }
+    }
+    if (lastBody.isNotEmpty) {
+      // 各种 UA 都没拿到清单：把网页开头留下来定位（本地日志，不上传）
+      final flat = lastBody.replaceAll('\r', ' ').replaceAll('\n', ' ');
+      CastLog.write(
+          'cast html body: ${flat.substring(0, flat.length.clamp(0, 1200))}');
+      OsdBus.show('投屏地址不是视频流（源站返回网页），请在 NewBox 换线路/源',
+          icon: Icons.error_outline);
+    }
+    return null;
+  }
+
+  /// 预检用的轻量 GET：只取前 8KB，拿到清单/网页开头就够判断了
+  Future<({int code, String ct, String body})> _castFetch(
+      String url, String ua, Map<String, String> headers) async {
     final client = http.Client();
     try {
-      final req = http.Request('GET', uri);
+      final req = http.Request('GET', Uri.parse(url));
       req.headers.addAll(headers);
-      if (!headers.containsKey('User-Agent')) {
-        req.headers['User-Agent'] =
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-            '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+      if (ua.isNotEmpty) req.headers['User-Agent'] = ua;
+      final resp = await client.send(req).timeout(const Duration(seconds: 8));
+      final buf = <int>[];
+      await for (final c in resp.stream.timeout(const Duration(seconds: 8))) {
+        buf.addAll(c);
+        if (buf.length >= 8192) break;
       }
-      req.headers['Range'] = 'bytes=0-8191';
-      final resp =
-          await client.send(req).timeout(const Duration(seconds: 10));
-      var head = '';
-      try {
-        final first =
-            await resp.stream.first.timeout(const Duration(seconds: 6));
-        head = String.fromCharCodes(first.take(120))
-            .replaceAll('\r', ' ')
-            .replaceAll('\n', ' ')
-            .trim();
-      } catch (_) {}
-      CastLog.write('cast preflight code=${resp.statusCode} '
-          'ct=${resp.headers['content-type'] ?? ''} host=${uri.host} '
-          'head=$head');
-      if (resp.statusCode >= 400) {
-        OsdBus.show('投屏源返回 ${resp.statusCode}，可能被源站防盗链拦截',
-            icon: Icons.error_outline);
-      }
-    } catch (e) {
-      CastLog.write('cast preflight FAILED host=${uri.host}: $e');
-      OsdBus.show('投屏源连不上：${uri.host}', icon: Icons.error_outline);
+      return (
+        code: resp.statusCode,
+        ct: resp.headers['content-type'] ?? '',
+        body: utf8.decode(buf.take(8192).toList(), allowMalformed: true),
+      );
     } finally {
       try {
         client.close();
