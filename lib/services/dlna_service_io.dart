@@ -64,6 +64,19 @@ class DlnaService {
   /// byebye——表现就是「投屏断了，手机还显示投屏中」或「搜不到设备」。
   final List<RawDatagramSocket> _ifaceSocks = [];
 
+  /// 网络巡检定时器（见 [_watchNetwork]）：长期运行中网络会变，
+  /// 组播成员关系与按网卡绑定的发送 socket 会静默失效
+  Timer? _netWatchTimer;
+
+  /// 上次记录的网卡指纹（网卡名 + IPv4 地址的有序集合）
+  String _ifaceSig = '';
+
+  /// 巡检节拍：网卡没变化时也用它驱动「定期补 join / 定期重建接收 socket」
+  int _watchTick = 0;
+
+  /// 巡检重入保护（_watchNetwork 是异步的）
+  bool _netRefreshing = false;
+
   /// GENA 事件订阅：key = 事件路径（/event/AVTransport 等）
   final Map<String, _EventSubscription> _subs = {};
   static const _subLifetime = Duration(seconds: 300);
@@ -254,6 +267,14 @@ class DlnaService {
     // 状态变化时立即推；位置整秒变化时推送，避免无意义风暴。
     _positionEventTimer =
         Timer.periodic(const Duration(seconds: 2), (_) => _pushTick());
+
+    // 网络巡检：SSDP 的组播成员关系、按网卡绑定的发送 socket、对外
+    // 通告的 LOCATION 地址，全部只在启动那一刻确定。连热点、WiFi 换网、
+    // DHCP 换址、驱动重置之后这份状态就过期了；以前只能由用户手动
+    // 「关开投屏服务」重建（见 [_watchNetwork]）
+    _netWatchTimer?.cancel();
+    _netWatchTimer =
+        Timer.periodic(const Duration(seconds: 15), (_) => _watchNetwork());
   }
 
   void _pushTick() {
@@ -290,6 +311,7 @@ class DlnaService {
     _aliveTimer?.cancel();
     _positionEventTimer?.cancel();
     _readyWatchTimer?.cancel();
+    _netWatchTimer?.cancel();
     for (final s in _subs.values) {
       s.expireTimer.cancel();
     }
@@ -305,6 +327,9 @@ class DlnaService {
     _aliveTimer = null;
     _positionEventTimer = null;
     _readyWatchTimer = null;
+    _netWatchTimer = null;
+    _ifaceSig = '';
+    _watchTick = 0;
     _ssdp = null;
     _http = null;
   }
@@ -424,16 +449,9 @@ class DlnaService {
     _ssdp = socket;
     // 每张网卡再绑一个发送 socket：主 socket 只能走默认路由那张卡
     await _bindIfaceSocks();
-    socket.listen((event) {
-      if (event != RawSocketEvent.read) return;
-      final dg = socket.receive();
-      if (dg == null) return;
-      final msg = String.fromCharCodes(dg.data);
-      if (!msg.toUpperCase().contains('M-SEARCH')) return;
-      final st = _headerValue(msg, 'ST');
-      if (st == null || st.isEmpty) return;
-      _respondSearch(dg.address, dg.port, st);
-    });
+    // 记下启动时的网卡指纹，巡检据此判断网络是否变了
+    _ifaceSig = _ifaceSigOf(_ifaces);
+    _listenSsdp(socket);
     // 启动时主动通告存在，提高被投屏端发现的概率
     for (var i = 0; i < 3; i++) {
       _notifyAlive();
@@ -464,15 +482,137 @@ class DlnaService {
     }
   }
 
+  /// 1900 端口收包循环：只处理 M-SEARCH（alive/byebye 是别人的事）
+  void _listenSsdp(RawDatagramSocket socket) {
+    socket.listen((event) {
+      if (event != RawSocketEvent.read) return;
+      final dg = socket.receive();
+      if (dg == null) return;
+      final msg = String.fromCharCodes(dg.data);
+      if (!msg.toUpperCase().contains('M-SEARCH')) return;
+      final st = _headerValue(msg, 'ST');
+      if (st == null || st.isEmpty) return;
+      _respondSearch(dg.address, dg.port, st);
+    });
+  }
+
+  /// 网卡指纹：网卡名 + IPv4 地址的有序集合。
+  /// 连上手机热点、WiFi 换网、DHCP 重新分配地址、虚拟网卡插拔都会改变它
+  String _ifaceSigOf(List<NetworkInterface> ifs) {
+    final parts = <String>[];
+    for (final i in ifs) {
+      for (final a in i.addresses) {
+        if (a.isLoopback || a.type != InternetAddressType.IPv4) continue;
+        if (a.address.startsWith('169.254.')) continue; // 链路本地：不可用
+        parts.add('${i.name}/${a.address}');
+      }
+    }
+    parts.sort();
+    return parts.join('|');
+  }
+
+  /// 在所有现有网卡上重新加入组播组。
+  /// 只补「成员关系」，不动 socket：Windows 上 Wi-Fi 重新关联、网卡驱动
+  /// 重置、休眠唤醒后成员关系会被静默丢掉，而 socket 本身仍然正常
+  void _rejoinMulticast() {
+    final socket = _ssdp;
+    if (socket == null) return;
+    for (final i in _ifaces) {
+      try {
+        socket.joinMulticast(InternetAddress('239.255.255.250'), i);
+      } catch (_) {}
+    }
+  }
+
+  /// 网络巡检（每 15 秒一拍）：
+  /// - 网卡/地址变了：重算 LOCATION 用 IP、重绑每网卡发送 socket、
+  ///   重新加入组播、重新通告三轮 alive；
+  /// - 没变也要定期补 join，并定期重建 1900 接收 socket。
+  ///
+  /// 为什么必须做：上面这些状态原本只在 [start] 那一刻建立一次。
+  /// 发送（NOTIFY alive）不依赖组播成员关系，所以微信/抖音（乐播 SDK，
+  /// 靠 alive 与私有发现）在状态过期后照样能找到本机；而 NewBox 这类
+  /// 只发 M-SEARCH 主动搜索的标准 DLNA 客户端收不到应答，表现就是
+  /// 「搜不到设备，把 App 里的投屏服务关一下再打开就好了」。
+  Future<void> _watchNetwork() async {
+    if (_ssdp == null || _netRefreshing) return;
+    _netRefreshing = true;
+    try {
+      List<NetworkInterface> ifs;
+      try {
+        ifs = await NetworkInterface.list(
+            type: InternetAddressType.IPv4, includeLoopback: false);
+      } catch (_) {
+        return;
+      }
+      final sig = _ifaceSigOf(ifs);
+      if (sig != _ifaceSig) {
+        _ifaceSig = sig;
+        _ifaces = ifs;
+        final oldIp = _ip;
+        _ip = await _localIp();
+        for (final s in _ifaceSocks) {
+          try {
+            s.close();
+          } catch (_) {}
+        }
+        _ifaceSocks.clear();
+        await _bindIfaceSocks();
+        _rejoinMulticast();
+        CastLog.write('DLNA net_changed $oldIp->$_ip [$sig]');
+        // 地址变了：旧 LOCATION 在发送端已经失效，重新通告三轮
+        for (var i = 0; i < 3; i++) {
+          _notifyAlive();
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+        }
+        return;
+      }
+      _watchTick++;
+      // 每 4 拍（约 1 分钟）补一次组播 join
+      if (_watchTick % 4 == 0) _rejoinMulticast();
+      // 每 20 拍（约 5 分钟）重建一次 1900 接收 socket：
+      // 有些故障从地址上看不出来（收包链路静默失效），只能整条重建，
+      // 等价于用户手动「关开投屏服务」，但不动 HTTP 服务/订阅/投屏状态
+      if (_watchTick % 20 == 0) await _recycleSsdp();
+    } catch (e) {
+      CastLog.write('DLNA net_watch_error: $e');
+    } finally {
+      _netRefreshing = false;
+    }
+  }
+
+  /// 重建 SSDP 接收 socket（先绑新的、成功后再关旧的，失败则保持原状）
+  Future<void> _recycleSsdp() async {
+    RawDatagramSocket socket;
+    try {
+      socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 1900,
+          reuseAddress: true);
+    } catch (e) {
+      CastLog.write('DLNA ssdp_recycle_failed: $e');
+      return;
+    }
+    final old = _ssdp;
+    _ssdp = socket;
+    _listenSsdp(socket);
+    _rejoinMulticast();
+    try {
+      old?.close();
+    } catch (_) {}
+    CastLog.write('DLNA ssdp_recycled');
+  }
+
   /// 从主 socket + 每张网卡的 socket 各发一遍组播包。
   /// 主 socket 覆盖默认路由；绑定各网卡 IP 的 socket 覆盖其余网卡。
   /// [pktFor] 可按本机 IP 重建包体（alive 的 LOCATION 必须写该网卡的 IP，
   /// 否则多网卡时发送端拿到的是另一张卡的地址，连不回来）。
   /// 重复包对 SSDP 无副作用（接收端按 USN 去重）。
-  void _multicast(String pkt, {String Function(String localIp)? pktFor}) {
-    try {
-      _ssdp?.send(pkt.codeUnits, InternetAddress('239.255.255.250'), 1900);
-    } catch (_) {}
+  void _multicast(String pkt,
+      {String Function(String localIp)? pktFor, bool skipDefault = false}) {
+    if (!skipDefault) {
+      try {
+        _ssdp?.send(pkt.codeUnits, InternetAddress('239.255.255.250'), 1900);
+      } catch (_) {}
+    }
     for (final s in _ifaceSocks) {
       try {
         final localIp = s.address.address;
@@ -558,6 +698,11 @@ class DlnaService {
 
   void _notifyAlive() {
     if (_ssdp == null) return;
+    // 启动时还没有网络（先开程序后连 WiFi/热点）：_ip 会是回环地址，
+    // 这时主 socket 发出去的 alive 带的是 http://127.0.0.1/... ，
+    // 微信/抖音只认设备名还能列出来，NewBox 这类会校验 LOCATION 的
+    // 客户端直接丢弃。宁可这一轮只发按网卡构造的包，也不发错误地址
+    final usableIp = !_ip.startsWith('127.') && !_ip.startsWith('169.254.');
     final usnBase = 'uuid:$_uuid';
     // 全部 6 个 USN（含 3 个 service 类型），与 ssdp:all 回复保持一致
     final entries = <List<String>>[
@@ -593,6 +738,7 @@ class DlnaService {
           'USN: ${e[1]}\r\n\r\n';
       _multicast(
         build(_location),
+        skipDefault: !usableIp,
         // 每张网卡通告自己的 IP，发送端（手机）才能真的连回本机
         pktFor: (ip) => build('http://$ip:$_port/device.xml'),
       );

@@ -4701,8 +4701,19 @@ class _WebChannelOverlayState extends State<_WebChannelOverlay> {
   bool _stallBusy = false;
   DateTime _stallCooldownUntil = DateTime.fromMillisecondsSinceEpoch(0);
 
-  /// 读取页面主视频 [有元素, 是否暂停, 当前播放位置]。
-  /// 优先取面积最大的视频，iframe 内一并统计
+  /// 本页起播（或稳定播放满一轮）的时刻：用于「连续播放 10 分钟后把
+  /// 自动重载次数清零」。不清零的话看门狗次数（默认 3 次）是整场会话
+  /// 的总预算，看一晚上用满之后看门狗就彻底失效，再黑屏只能手动重载
+  DateTime? _webPlayReadyAt;
+
+  /// 探针连续失败次数（页面 JS 不响应 / WebView 内核已停）：
+  /// 连续两拍都失败才计入卡死，避免站点跳转瞬间的短暂无响应被误判
+  int _probeDeadStreak = 0;
+
+  /// 读取页面主视频 [有元素, 是否暂停, 当前播放位置, 错误码, readyState]。
+  /// 优先取面积最大的视频，iframe 内一并统计。
+  /// 错误码/readyState 用来区分「在缓冲」和「播放器已经废了」：
+  /// video.error 有值说明源已断（黑屏/停止），不必再等位置推进
   static const String _healthJs = r'''
 (function(){
   function collect(root, out){
@@ -4719,7 +4730,7 @@ class _WebChannelOverlayState extends State<_WebChannelOverlay> {
   }
   var vs = [];
   collect(document, vs);
-  if (!vs.length) return [0, 0, 0];
+  if (!vs.length) return [0, 0, 0, 0, 0];
   var best = null, bestA = 0;
   for (var i=0;i<vs.length;i++){
     var r;
@@ -4731,69 +4742,112 @@ class _WebChannelOverlayState extends State<_WebChannelOverlay> {
     for (var i=0;i<vs.length;i++){ if (!vs[i].paused) { best = vs[i]; break; } }
     if (!best) best = vs[0];
   }
-  var ct = 0;
+  var ct = 0, err = 0, rs = 0;
   try{ ct = best.currentTime || 0; }catch(e){}
-  return [1, best.paused ? 1 : 0, ct];
+  try{ err = best.error ? (best.error.code || 1) : 0; }catch(e){}
+  try{ rs = best.readyState || 0; }catch(e){}
+  return [1, best.paused ? 1 : 0, ct, err, rs];
 })();
 ''';
 
-  /// 网页卡死自动重载：前台播放且已起播时，播放位置连续 8 拍
-  /// （24 秒）没有推进且不是用户暂停 → 重载当前频道。
-  /// 设置「失败自动重载」可关闭；每频道最多重载「自动重试次数」次。
+  /// 网页卡死自动重载。每 3 秒一拍，累计 8 分即重载：
+  /// - 播放位置不推进：1 分/拍（约 24 秒）；
+  /// - 起播后 video 元素整个消失（站点播放器崩了/被导航走）：2 分/拍；
+  /// - video.error 报错、JS 探针超时或抛异常（WebView 内核被回收）：4 分/拍。
+  ///
+  /// 旧实现只认「位置不推进」，且探针抛异常时直接 return——WebView2
+  /// 渲染进程被系统回收后 evaluateJavascript 会一直抛异常（不是超时），
+  /// 于是黑屏就永久停在那里，只能手动重载。CCTV 这类长时直播偶发掉流
+  /// 也走同一条自愈路径。
   Future<void> _checkStall() async {
-    if (!mounted || _stallBusy || !widget.foreground || !_webPlayReady) return;
+    if (!mounted || _stallBusy || !widget.foreground || !_loaded) return;
     final ctl = Provider.of<PlayerController>(context, listen: false);
     if (!ctl.settings.autoReloadStall) return;
     if (DateTime.now().isBefore(_stallCooldownUntil)) return;
-    // 重载次数用设置里的「自动重试次数」（与内置播放器失败重试共用）
-    if (ctl.autoReloadCount >= ctl.settings.retryTimes) return;
     final c = _webController;
     if (c == null) return;
+    // 重载次数用设置里的「自动重试次数」（与内置播放器失败重试共用）
+    if (ctl.autoReloadCount >= ctl.settings.retryTimes) return;
     _stallBusy = true;
     try {
       dynamic r;
-      var stalled = false;
+      var score = 0;
+      var probeDead = false;
       try {
         r = await c
             .evaluateJavascript(source: _healthJs)
             .timeout(const Duration(seconds: 4));
-      } on TimeoutException {
-        // 页面主线程完全无响应（连注入 JS 都执行不了）：同样按无进展计拍
-        stalled = true;
       } catch (_) {
-        return;
+        // 超时或直接抛异常：页面主线程无响应，或 WebView 内核已经停了
+        probeDead = true;
       }
       if (!mounted) return;
-      if (!stalled) {
+      if (probeDead) {
+        _probeDeadStreak++;
+        if (_probeDeadStreak >= 2) score = 4;
+      } else {
+        _probeDeadStreak = 0;
         if (r is! List || r.length < 3) return;
         bool flag(dynamic v) => v == 1 || v?.toString() == '1';
-        // 页面没有视频元素 / 视频处于暂停：都不算卡死
-        if (!flag(r[0]) || flag(r[1])) {
+        int toInt(dynamic v) => int.tryParse(v?.toString() ?? '') ?? 0;
+        final hasVideo = flag(r[0]);
+        if (flag(r[1])) {
+          // 用户/站点主动暂停：不算卡死
           _stallTicks = 0;
           _lastVideoCt = -1;
           return;
         }
-        final ct = double.tryParse(r[2]?.toString() ?? '') ?? -1;
-        if (ct < 0) {
+        if (!_webPlayReady) {
+          // 还没起播（等用户点播、站点首屏慢）：页面还能执行 JS 就不干预，
+          // 起播兜底交给 _beginLoad 里的定时器
           _stallTicks = 0;
           return;
         }
-        final last = _lastVideoCt;
-        _lastVideoCt = ct;
-        if (last < 0) return; // 首次采样只记基准
-        if ((ct - last).abs() > 0.3) {
-          _stallTicks = 0; // 播放位置在推进：正常
-          return;
+        final errCode = r.length > 3 ? toInt(r[3]) : 0;
+        if (!hasVideo) {
+          // 起播后播放器元素没了：同样是一片黑，按两分计
+          score = 2;
+          _lastVideoCt = -1;
+        } else if (errCode > 0) {
+          // 视频源已断（解码/网络错误）：一分钟内必然恢复不了，尽快重载
+          score = 4;
+        } else {
+          final readyState = r.length > 4 ? toInt(r[4]) : -1;
+          final ct = double.tryParse(r[2]?.toString() ?? '') ?? -1;
+          if (ct < 0) {
+            _stallTicks = 0;
+            return;
+          }
+          final last = _lastVideoCt;
+          _lastVideoCt = ct;
+          if (last < 0) return; // 首次采样只记基准
+          if ((ct - last).abs() > 0.3) {
+            // 播放位置在推进：正常。稳定播放满 10 分钟就把自动重载
+            // 次数清零，让看门狗按「连续失败」而不是「整场总次数」计
+            _stallTicks = 0;
+            final at = _webPlayReadyAt;
+            if (at != null &&
+                DateTime.now().difference(at) > const Duration(minutes: 10)) {
+              _webPlayReadyAt = DateTime.now();
+              if (ctl.autoReloadCount > 0) ctl.clearAutoReload();
+            }
+            return;
+          }
+          // readyState=0（HAVE_NOTHING）说明连元数据都没有，源已经不可用
+          score = readyState == 0 ? 2 : 1;
         }
       }
-      if (++_stallTicks < 8) return;
-      // 24 秒没有任何推进：判定卡死，自动重载当前频道
+      if (score == 0) return;
+      _stallTicks += score;
+      if (_stallTicks < 8) return;
+      // 判定卡死：自动重载当前频道
       _stallTicks = 0;
       _lastVideoCt = -1;
+      _probeDeadStreak = 0;
       ctl.markAutoReload();
       _stallCooldownUntil = DateTime.now().add(const Duration(seconds: 40));
-      WebDiag.log(
-          'auto_reload', 'n=${ctl.autoReloadCount}|title=${widget.title}');
+      WebDiag.log('auto_reload',
+          'n=${ctl.autoReloadCount}|score=$score|dead=${probeDead ? 1 : 0}|title=${widget.title}');
       await ctl.reloadCurrentChannel();
     } finally {
       _stallBusy = false;
@@ -4875,6 +4929,7 @@ class _WebChannelOverlayState extends State<_WebChannelOverlay> {
   void _markWebPlayReady() {
     if (_webPlayReady || _sniffDone) return;
     _webPlayReady = true;
+    _webPlayReadyAt = DateTime.now();
     WebDiag.log('web_ready', 'sniff=$_sniffEnabled');
     // 默认无嗅探：网页起播即推前台（没有接管候选的来源，不必黑屏
     // 等宽限）；仅兜底重载带嗅探时才给 6 秒确认直连主流
@@ -7471,6 +7526,8 @@ class _WebChannelOverlayState extends State<_WebChannelOverlay> {
     _lastVideoCt = -1;
     _stallBusy = false;
     _stallCooldownUntil = DateTime.fromMillisecondsSinceEpoch(0);
+    _webPlayReadyAt = null;
+    _probeDeadStreak = 0;
     // 注意：这里不能 setState——本方法由 didUpdateWidget 调用，
     // 正处于 rebuild 过程中；字段变更会随本次 build 自然生效
   }

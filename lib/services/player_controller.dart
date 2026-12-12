@@ -137,6 +137,15 @@ class PlayerController extends ChangeNotifier {
   // DLNA 投屏接收服务（接收其它设备推送的视频）
   final DlnaService dlnaService = DlnaService();
   bool _isCasting = false;
+  /// 投屏互斥冷却：本机主动/被动结束投屏、回到直播或网页后的一小段时间内，
+  /// 发送端的重连/残留投屏命令一律拒绝。否则「已回到本地播放，手机后台
+  /// 又自动重连推一次」会把投屏重新盖上来，形成直播声 + 投屏声两路并存。
+  DateTime? _castSuppressUntil;
+  static const Duration _castSuppressWindow = Duration(seconds: 12);
+  /// 冷却期内用于识别「同一段投屏内容的残留重连」：只有同 URL 或同标题
+  /// 才拒绝，真正的新片/下一集（URL、标题都变了）照常接收，避免误伤连播。
+  String? _lastCastUrl;
+  String? _lastCastTitle;
   /// 最近一次**真实播放**的频道（直播/电台/网页），投屏结束后的恢复目标。
   ///
   /// 语义必须是"最后一次真实播放的台"，而不是"上一次投屏前那一刻的台"：
@@ -1570,6 +1579,22 @@ class PlayerController extends ChangeNotifier {
 
   /// 播放投屏推送的 URL（记录投屏前频道用于断开恢复）
   Future<void> playCastUrl(String url, String title) async {
+    // 互斥：刚结束投屏回到本地播放时，发送端若重连/重推，直接拒掉，
+    // 绝不允许投屏再次盖在直播/网页上（否则两路声音并存）。
+    final suppressUntil = _castSuppressUntil;
+    if (suppressUntil != null && DateTime.now().isBefore(suppressUntil)) {
+      final sameUrl = _lastCastUrl != null && url == _lastCastUrl;
+      final sameTitle = _lastCastTitle != null && title == _lastCastTitle;
+      if (sameUrl || sameTitle) {
+        CastLog.write('cast play REJECTED (cooldown, same cast): $title');
+        dlnaService.clearCurrentMedia();
+        dlnaService.kickCastClients(forceByebye: true);
+        return;
+      }
+    }
+    _castSuppressUntil = null;
+    _lastCastUrl = url;
+    _lastCastTitle = title;
     // 正在等待画面里来了新投屏：直接接上，链路保持，不能断开
     _clearCastWait(notifyPeer: false);
     // 紧接 Stop 到达的新投屏：取消挂起的"恢复上次频道"和"播完兜底"
@@ -1655,6 +1680,11 @@ class PlayerController extends ChangeNotifier {
   Future<void> stopCastAndRestore(
       {bool userInitiated = false, bool peerStop = false}) async {
     if (!_isCasting) return;
+    // 互斥：停止投屏的指令一到，先把投屏音频掐掉，别让恢复前的空窗
+    // （或发送端反复 Stop→SetURI 的间隙）一直出声。
+    try {
+      await _videoController?.pause();
+    } catch (_) {}
     // 手动断开：立刻把断开信号发出去，不等 800ms 防抖。
     // 防抖窗口是留给「发送端 Stop→几十毫秒→SetURI→Play」连播的，
     // 用户主动点断开没有后续动作，等 800ms 只会让手机端慢半拍还显示
@@ -1716,6 +1746,8 @@ class PlayerController extends ChangeNotifier {
       // 必须发 kickCastClients() 让投屏端收到断开信号（规范）
       _isCasting = false;
       dlnaService.kickCastClients();
+      // 互斥锁：真断开后进入冷却期，期间拒绝发送端的重连/残留投屏。
+      _castSuppressUntil = DateTime.now().add(_castSuppressWindow);
     }
     // 录制/播放器状态清理：真断开和等待都要做
     _watchPosMs = -1;
@@ -2227,6 +2259,8 @@ class PlayerController extends ChangeNotifier {
       // 只 clearCurrentMedia 对微信视频号这类不订阅 GENA 的发送端无效
       //（它只认 SSDP byebye 和轮询结果），手机端会一直显示「已连接」
       dlnaService.kickCastClients();
+      // 互斥锁：手动切台离开投屏后同样进入冷却期。
+      _castSuppressUntil = DateTime.now().add(_castSuppressWindow);
     }
     // 记录「最后一次真实播放的台」= 投屏结束后的恢复目标。
     // 只在真实频道上写，投屏占位频道永远不写；这样连投几次屏、
@@ -2282,7 +2316,11 @@ class PlayerController extends ChangeNotifier {
       try {
         // ignore: avoid_dynamic_calls
         webController?.evaluateJavascript(
-          source: "document.documentElement.style.background='#000';"
+          // 互斥：离开网页就把页面里的媒体全部暂停——控件被隐藏/缩小后
+          // 原生 WebView 仍可能继续出声，和随后的直播/投屏叠成两路声音。
+          source: "try{document.querySelectorAll('video,audio').forEach("
+              "function(m){try{m.pause();}catch(e){}});}catch(e){}"
+              "document.documentElement.style.background='#000';"
               "if(document.body){document.body.style.background='#000';}",
         );
       } catch (_) {
@@ -4422,6 +4460,13 @@ class PlayerController extends ChangeNotifier {
   int get autoReloadCount => _autoReloadCount;
 
   void markAutoReload() => _autoReloadCount++;
+
+  /// 清零自动重载次数：网页看门狗连续稳定播放足够久后调用，
+  /// 让次数预算只约束「连续失败」，不约束整场会话
+  void clearAutoReload() {
+    if (_autoReloadCount == 0) return;
+    _autoReloadCount = 0;
+  }
 
   // ==================== 音频直播「假死」判定 ====================
   //
