@@ -1579,6 +1579,28 @@ class PlayerController extends ChangeNotifier {
 
   /// 播放投屏推送的 URL（记录投屏前频道用于断开恢复）
   Future<void> playCastUrl(String url, String title) async {
+    // NewBox/TVBox 的 JS 源常把「播放必须带的请求头」拼在 URL 尾部：
+    //   http://host/a.m3u8;{User-Agent@okhttp/3.14||Referer@https://...}
+    // DLNA 协议只传一个裸地址，手机端自己播放时用的 UA/Referer 不会跟过来；
+    // 不剥掉这段后缀，地址本身就非法，剥了但不设头又会被源站防盗链拦下
+    // （表现就是手机能放、投到本机黑屏不出画面）。
+    var castUa = '';
+    var castReferer = '';
+    final hdrIdx = url.indexOf(';{');
+    if (hdrIdx > 0 && url.trimRight().endsWith('}')) {
+      final raw = url.substring(hdrIdx + 2).trimRight();
+      for (final kv in raw.substring(0, raw.length - 1).split('||')) {
+        final at = kv.indexOf('@');
+        if (at <= 0) continue;
+        final k = kv.substring(0, at).trim().toLowerCase();
+        final v = kv.substring(at + 1).trim();
+        if (k == 'user-agent') castUa = v;
+        if (k == 'referer') castReferer = v;
+      }
+      url = url.substring(0, hdrIdx);
+      CastLog.write('cast hdr suffix ua=${castUa.isNotEmpty ? 1 : 0} '
+          'referer=${castReferer.isNotEmpty ? 1 : 0}');
+    }
     // 互斥：刚结束投屏回到本地播放时，发送端若重连/重推，直接拒掉，
     // 绝不允许投屏再次盖在直播/网页上（否则两路声音并存）。
     final suppressUntil = _castSuppressUntil;
@@ -1665,6 +1687,8 @@ class PlayerController extends ChangeNotifier {
       name: title.isEmpty ? 'DLNA 投屏' : title,
       streamUrls: [url],
       categoryId: 'dlna',
+      userAgent: castUa,
+      httpReferer: castReferer,
     );
     await playChannel(cast);
   }
@@ -3178,6 +3202,12 @@ class PlayerController extends ChangeNotifier {
         streamUrl = proxied;
       }
     }
+    // 投屏 HLS 起播的同时探一次源（不阻塞起播）：DLNA 只带裸地址，
+    // 以前失败只有一句"初始化超时"，分不清是源已失效、被防盗链拦下，
+    // 还是本机根本连不上这台服务器。预检把真实原因落进 CastLog
+    if (_isCasting && isHls) {
+      unawaited(_diagCastSource(streamUrl, headers));
+    }
     final path = (Uri.tryParse(streamUrl)?.path ?? '').toLowerCase();
     final segName = path.split('/').isEmpty ? '' : path.split('/').last;
     final dotIdx = segName.lastIndexOf('.');
@@ -3320,6 +3350,8 @@ class PlayerController extends ChangeNotifier {
       // （0xc0000409）。该实例既不接管也不释放，任其自然结束
       debugPrint('源 ${_sourceIndex + 1}/$sourceCount 初始化超时');
       if (_isCasting) {
+        CastLog.write('cast init TIMEOUT ${initTimeout.inSeconds}s '
+            'hls=$isHls host=${Uri.tryParse(streamUrl)?.host ?? ''}');
         // 投屏首拉偶发"音频已通、视频尺寸迟迟不上报"导致 initialize 超时：
         // 用同一 URL 原地重拉一次，仍失败再走备用源/报错
         if (!_castInitRetried) {
@@ -3353,6 +3385,10 @@ class PlayerController extends ChangeNotifier {
       // initialize 抛错（非超时）：实例已结束，可安全释放，避免泄漏
       if (!identical(c, _videoController)) discardLate();
       debugPrint('源 ${_sourceIndex + 1}/$sourceCount 播放失败: $e');
+      if (_isCasting) {
+        CastLog.write('cast init ERROR hls=$isHls '
+            'host=${Uri.tryParse(streamUrl)?.host ?? ''}: $e');
+      }
       // 自动尝试下一个源
       if (hasNextSource) {
         _sourceIndex++;
@@ -3369,6 +3405,49 @@ class PlayerController extends ChangeNotifier {
       _enterErrorOrRetry();
     }
     notifyListeners();
+  }
+
+  /// 投屏源预检（仅诊断）：拉头一小段，记录 HTTP 状态与清单开头。
+  /// 只在投屏 HLS 起播时并行调用，不参与起播判定、不阻塞播放器
+  Future<void> _diagCastSource(String url, Map<String, String> headers) async {
+    final uri = Uri.tryParse(url);
+    if (uri == null || !(uri.isScheme('http') || uri.isScheme('https'))) return;
+    final client = http.Client();
+    try {
+      final req = http.Request('GET', uri);
+      req.headers.addAll(headers);
+      if (!headers.containsKey('User-Agent')) {
+        req.headers['User-Agent'] =
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+            '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+      }
+      req.headers['Range'] = 'bytes=0-8191';
+      final resp =
+          await client.send(req).timeout(const Duration(seconds: 10));
+      var head = '';
+      try {
+        final first =
+            await resp.stream.first.timeout(const Duration(seconds: 6));
+        head = String.fromCharCodes(first.take(120))
+            .replaceAll('\r', ' ')
+            .replaceAll('\n', ' ')
+            .trim();
+      } catch (_) {}
+      CastLog.write('cast preflight code=${resp.statusCode} '
+          'ct=${resp.headers['content-type'] ?? ''} host=${uri.host} '
+          'head=$head');
+      if (resp.statusCode >= 400) {
+        OsdBus.show('投屏源返回 ${resp.statusCode}，可能被源站防盗链拦截',
+            icon: Icons.error_outline);
+      }
+    } catch (e) {
+      CastLog.write('cast preflight FAILED host=${uri.host}: $e');
+      OsdBus.show('投屏源连不上：${uri.host}', icon: Icons.error_outline);
+    } finally {
+      try {
+        client.close();
+      } catch (_) {}
+    }
   }
 
   void _onVideoListener(OmiVideoBackend self) {
