@@ -3457,6 +3457,16 @@ class PlayerController extends ChangeNotifier {
           // 拿到真清单：若是靠换 UA 拿到的，把这个 UA 交给播放内核
           return ua == baseUa ? null : (url: '', ua: ua);
         }
+        // 源站明说「链接已失效」：这类取流接口按次签发（一次性/短时效/
+        // 绑定来源），发送端 App 能播是因为它现场重新解析领新地址，
+        // 投过来的这条是它用剩的凭证。换 UA、换内核都没用，直接告诉
+        // 用户怎么办，不必再试其余 UA
+        if (_isExpiredCastPage(body)) {
+          CastLog.write('cast link expired host=$host');
+          OsdBus.show('投屏链接已失效，请重新播放后再投屏一次',
+              icon: Icons.link_off);
+          return null;
+        }
         // 返回的是网页：试着把真实流地址挖出来直接播
         final m = mediaRe.firstMatch(body);
         if (m != null) {
@@ -3479,10 +3489,30 @@ class PlayerController extends ChangeNotifier {
       final flat = lastBody.replaceAll('\r', ' ').replaceAll('\n', ' ');
       CastLog.write(
           'cast html body: ${flat.substring(0, flat.length.clamp(0, 1200))}');
-      OsdBus.show('投屏地址不是视频流（源站返回网页），请在 NewBox 换线路/源',
+      OsdBus.show('投屏链接无效：不是视频流，请换个源再试',
           icon: Icons.error_outline);
     }
     return null;
+  }
+
+  /// 源站返回的是不是「链接已失效」提示页。
+  /// 实测（getAdvM3u8 一类取流接口）：失效时返回的是 200 text/plain，
+  /// 正文写着「链接失效了 / 请重新获取」，不是 HTTP 错误码，只能按内容
+  /// 识别。各家措辞不同，多认几种写法
+  bool _isExpiredCastPage(String body) {
+    const keys = [
+      '链接失效',
+      '链接已失效',
+      '地址失效',
+      '地址已失效',
+      '请重新获取',
+      '链接已过期',
+      '已过期',
+    ];
+    for (final k in keys) {
+      if (body.contains(k)) return true;
+    }
+    return false;
   }
 
   /// 预检用的轻量 GET：只取前 8KB，拿到清单/网页开头就够判断了
