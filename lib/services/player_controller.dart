@@ -2314,6 +2314,11 @@ class PlayerController extends ChangeNotifier {
       _sniffNativeActive = false;
       _abandonedSniffWebUrl = null;
       _userWebChoiceUrl = null;
+      // 关键：把「本次播放来自网页嗅探」也一并清掉。它只在起播【成功】
+      // 时才复位，若新台（比如电台/电视伴音）起播失败，错误分支会看到
+      // 上一台遗留的 true，进而触发「切回网页播放」——表现就是播放中途
+      // 突然黑屏、跳到上一个网页频道的播放页。
+      _sniffedFromWeb = false;
     }
     // 网页频道（webview:// 包装的网站）：停掉视频，切到内嵌网页控件，
     // 由网站自身的播放器播放；节目单/信息面板浮层继续显示在其上
