@@ -53,17 +53,30 @@ class IcyMetadataReader {
   }
 
   Future<void> _loop(int gen, Uri url, Map<String, String>? headers) async {
+    // 连接存活不足 20 秒算「没连上」。很多电台（尤其 Icecast 限了
+    // max-listeners / 单 IP 连接数）会收下第二条连接后立刻掐断——
+    // 旧写法只要不抛异常就把失败计数归零，于是每 2 秒重连一次，
+    // 对同一个台形成连接风暴，反而把真正在放声的那条连接拖出卡顿。
+    // 现在短命连接也计入失败，指数退避到最长 2 分钟。
     var failCount = 0;
     while (_running && gen == _gen) {
+      final began = DateTime.now();
+      var ok = true;
       try {
         await _connectOnce(gen, url, headers);
-        failCount = 0;
       } catch (_) {
-        failCount++;
+        ok = false;
       }
       if (!_running || gen != _gen) return;
-      // 服务器断开/连不上：退避重连（电台常挂很久，不能一断就放弃）
-      final wait = failCount == 0 ? 2 : math.min(30, 5 * failCount);
+      final livedMs = DateTime.now().difference(began).inMilliseconds;
+      if (!ok || livedMs < 20000) {
+        failCount++;
+      } else {
+        failCount = 0;
+      }
+      // 正常断流（放了几分钟才断）：3 秒后立刻接回来；反复短命失败：
+      // 10/20/30…最多 120 秒一次，别打扰主连接
+      final wait = failCount == 0 ? 3 : math.min(120, 10 * failCount);
       await Future<void>.delayed(Duration(seconds: wait));
     }
   }

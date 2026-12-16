@@ -14,6 +14,7 @@ class OmiVideoController extends ChangeNotifier implements OmiVideoBackend {
     Map<String, String>? headers,
     String? formatHint,
     int bufferSeconds = 5,
+    int rwTimeoutUs = 15000000,
   });
 
   OmiVideoValue get value => const OmiVideoValue();

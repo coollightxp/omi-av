@@ -21,8 +21,9 @@ class OmiVideoMdkController extends ChangeNotifier implements OmiVideoBackend {
     Map<String, String>? headers,
     String? formatHint,
     int bufferSeconds = 5,
+    int rwTimeoutUs = 15000000,
   }) : _url = url {
-    _register(bufferSeconds);
+    _register(bufferSeconds, rwTimeoutUs);
     _pc = VideoPlayerController.networkUrl(
       url,
       httpHeaders: headers ?? const <String, String>{},
@@ -40,6 +41,7 @@ class OmiVideoMdkController extends ChangeNotifier implements OmiVideoBackend {
 
   static bool _registered = false;
   static int _bufferSecs = -1;
+  static int _rwTimeoutUs = -1;
 
   /// 只在第一次用到 MDK 时注册：不切换引擎的用户完全不受影响（Windows
   /// 上也不会去加载 mdk.dll）。
@@ -53,10 +55,20 @@ class OmiVideoMdkController extends ChangeNotifier implements OmiVideoBackend {
   ///
   /// OMPlayer 那套 MDK 用的是 `player.buffer.range`（起播预读 + 缓冲
   /// 上限）+ avio 断线重连，不碰帧率探测，所以它投屏正常。这里对齐。
-  static void _register(int bufferSeconds) {
-    if (_registered && _bufferSecs == bufferSeconds) return;
+  ///
+  /// [rwTimeoutUs] 是 avio 读超时（**微秒**，ffmpeg 约定）：**必须明显
+  /// 小于** `buffer.range` 的上限，断流时才能在缓冲垫耗光之前断开重连，
+  /// 做到「听不出来」。电台给 5 秒（缓冲垫 8 秒），视频/投屏沿用 15 秒
+  /// （这类源卡死多是 CDN 挂了某段 Range，硬超时太短会反复空转重连）。
+  static void _register(int bufferSeconds, int rwTimeoutUs) {
+    if (_registered &&
+        _bufferSecs == bufferSeconds &&
+        _rwTimeoutUs == rwTimeoutUs) {
+      return;
+    }
     _registered = true;
     _bufferSecs = bufferSeconds;
+    _rwTimeoutUs = rwTimeoutUs;
     // 上限 120 秒与 MPV 侧一致；起播预读最多 3 秒，避免大缓冲等太久
     final maxMs = bufferSeconds.clamp(5, 120) * 1000;
     final startMs = maxMs < 3000 ? maxMs : 3000;
@@ -80,7 +92,8 @@ class OmiVideoMdkController extends ChangeNotifier implements OmiVideoBackend {
           'avio.reconnect_streamed': '1',
           'avio.reconnect_on_network_error': '1',
           'avio.reconnect_delay_max': '5',
-          'avio.rw_timeout': '15000000',
+          // 单位微秒（ffmpeg rw_timeout 约定）：15000000 = 15 秒
+          'avio.rw_timeout': '$rwTimeoutUs',
           // 起播预读 + 缓冲上限（毫秒）；不丢帧、不改帧率探测
           'buffer.range': '$startMs+$maxMs',
           // 解封装容错：部分 Icecast 电台（AsiaFM 亚洲粤语台等）的 AAC

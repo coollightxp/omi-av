@@ -17,6 +17,7 @@ class OmiVideoController extends ChangeNotifier implements OmiVideoBackend {
     Map<String, String>? headers,
     String? formatHint,
     int bufferSeconds = 5,
+    int rwTimeoutUs = 15000000,
   }) {
     VideoFormat? fmt;
     if (formatHint == 'hls') fmt = VideoFormat.hls;

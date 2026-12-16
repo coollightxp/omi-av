@@ -306,7 +306,10 @@ class PlayerController extends ChangeNotifier {
 
   /// ICY 标题延迟落库（比听到的声音提前几秒，见 [_queueIcyTitle]）
   Timer? _icyTitleTimer;
-  static const _icyTitleDelay = Duration(seconds: 3);
+
+  /// 标题比声音早到一个缓冲垫的时间：延迟太小就会出现「上一首还在唱、
+  /// 标题已经跳了」。缓冲垫（电台）从 5 秒抬到 8 秒后，这里同步 3→6。
+  static const _icyTitleDelay = Duration(seconds: 6);
 
   /// 读取器代际：换台时旧连接迟到的标题直接丢弃
   int _icyGen = 0;
@@ -3160,16 +3163,28 @@ class PlayerController extends ChangeNotifier {
     // 播放列表滑动窗口只有十来秒可下，目标缓冲比窗口还大物理上
     // 永远填不满，接收端迟迟不进播放态，发送端 SDK 等不到就直接
     // 断开投屏（实测缓冲设 20 秒后抖音投屏必掉）
+    // 电台（纯音频直播）单独一档：见下方 radio 分支。
     final rawUrl = channel.streamUrls[_sourceIndex].toLowerCase();
     final isHls = rawUrl.contains('.m3u8') || rawUrl.contains('.m3u');
+    // 电台：不投屏、纯音频直播。没有进度条/seek，多几秒延迟用户无感，
+    // 但缓冲垫越厚，网络抖动时越不容易断声——垫底 8 秒（比用户设置更
+    // 小时也按 8 秒）。配套把 avio 读超时压到 5 秒（见下方 rwTimeoutUs）：
+    // 断流时读超时先到、立刻重连，缓冲垫还没耗光就接上了，听不出来。
+    // 老配置是「缓冲 5 秒 + 读超时 15 秒」，一停流要干等十几秒才重连，
+    // 用户听到的就是十几秒静音（反馈的「电台很卡」）。
+    final radio = channel.isRadio && !_isCasting;
     var bufSecs = _settings.bufferSeconds;
-    if (_isCasting) {
+    if (radio) {
+      if (bufSecs < 8) bufSecs = 8;
+    } else if (_isCasting) {
       if (isHls) {
         if (bufSecs > 10) bufSecs = 10;
       } else {
         bufSecs = 30;
       }
     }
+    // avio 读超时（微秒，ffmpeg 约定）：电台 5 秒，其余 15 秒
+    final rwTimeoutUs = radio ? 5000000 : 15000000;
 
     // 频道声明的自定义 UA（M3U http-user-agent）：部分源（如 APTV）
     // 必须带指定 UA，否则返回 404/广告。fvp 经 ffmpeg 透传 HTTP 头。
@@ -3267,6 +3282,7 @@ class PlayerController extends ChangeNotifier {
       headers: headers.isEmpty ? null : headers,
       formatHint: formatHint,
       bufferSeconds: bufSecs,
+      rwTimeoutUs: rwTimeoutUs,
       // 「真波形纹理/电平驱动波形」两个实验项已下架（2026-11：与音效
       // 滤镜抢 af/vo 链，冲突排查成本高）；波形一律走 Flutter 模拟动画
     );

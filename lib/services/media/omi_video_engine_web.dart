@@ -7,11 +7,13 @@ OmiVideoBackend createOmiVideoBackend({
   Map<String, String>? headers,
   String? formatHint,
   int bufferSeconds = 5,
+  int rwTimeoutUs = 15000000,
 }) {
   return OmiVideoController.network(
     url,
     headers: headers,
     formatHint: formatHint,
     bufferSeconds: bufferSeconds,
+    rwTimeoutUs: rwTimeoutUs,
   );
 }
