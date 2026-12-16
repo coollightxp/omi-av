@@ -139,6 +139,10 @@ https://lhttp.qingting.fm/live/20194/64k.mp3
 https://ls-hw.qtfm.cn/live/5022308/64k.m3u8
 https://lhttp-hw.qtfm.cn/live/5022308/64k.mp3
 # ===== 故事·相声 =====
+#EXTINF:-1 tvg-chno="55" group-title="故事·相声" radio="true" tvg-logo="http://pic.qtfm.cn/2015/1009/20151009094853845.jpg!200",听云相声台
+https://m.tyradio.uk/tyxs.mp3
+#EXTINF:-1 tvg-chno="56" group-title="故事·相声" radio="true" tvg-logo="http://pic.qtfm.cn/2021/0111/upload_a4542a554db7e6d24ee477b93ebb10a7.4017072-1F1D2289-A720-442C-84B2-25A04EB61FBC!200",听云评书台
+https://m.tyradio.uk/typs.mp3
 #EXTINF:-1 tvg-chno="57" group-title="故事·相声" radio="true",安徽小说评书广播
 https://ls-hw.qtfm.cn/live/1951/64k.m3u8
 https://lhttp.qtfm.cn/live/1951/64k.mp3

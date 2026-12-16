@@ -3309,6 +3309,12 @@ class PlayerController extends ChangeNotifier {
     if (_isCasting) {
       initTimeout =
           isHls ? const Duration(seconds: 45) : const Duration(seconds: 15);
+    } else if (radio && isHls) {
+      // 电台 HLS：起播要先拿主清单、再拿第一个分片，还要凑够预读，
+      // 按默认 5 秒经常来不及就被判超时→重试，用户感受就是「连好几次
+      // 才连上」。至少给 25 秒（网络好时几十毫秒就返回，不会真等满）。
+      final s = _settings.sourceTimeoutSeconds.clamp(3, 60);
+      initTimeout = Duration(seconds: s < 25 ? 25 : s);
     } else {
       initTimeout =
           Duration(seconds: _settings.sourceTimeoutSeconds.clamp(3, 60));

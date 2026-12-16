@@ -32,10 +32,11 @@ class StreamProbe {
   /// 连续失败多少次才认定不可用
   static const int deadThreshold = 2;
 
-  /// 连续失效多少天后彻底撤掉（列表不再显示、日常不再探测；清单文本
-  /// 仍保留）。用户口径：挂半年「失效」标没意义，就是这源废了。想再验证
-  /// 点「检测可用性」（force 会连撤掉的一起探），通过就自动回来
-  static const int purgeAfterDays = 30;
+  /// 失效台的复探间隔（小时）。**隐藏一律是临时的**：清单里还有这个台，
+  /// 就一直按这个间隔重探，哪天对端恢复、探测通过就自动回到列表。
+  /// 不做「失效 N 天后彻底撤掉」——台随时可能回来（云听这类尤其常见），
+  /// 永久封杀等于替用户做了错误决定。
+  static const int deadRecheckHours = 12;
 
   /// 一轮探测的失败率超过这个比例（且样本够多）就判「本机网络/对端异常」，
   /// 整轮结果作废。否则一次断网会把所有台累计成死台，30 天后被集体撤掉
@@ -132,14 +133,16 @@ class StreamProbe {
     return !e.ok && e.fails >= deadThreshold;
   }
 
-  /// 是否已「撤掉」：连续失效超过 30 天，这源基本废了，不再显示也不再
-  /// 参与日常探测（清单文本仍保留，想验证点手动检测即可）
-  static bool isPurged(String url) {
+  /// 结果是否该重探：活台按 [freshDays] 保鲜，**失效台按 [deadRecheckHours]**
+  /// 勤快复查——隐藏只是临时状态，恢复了就要尽快回来
+  static bool _needsProbe(String url) {
     final e = _results[url.trim()];
-    if (e == null || e.ok) return false;
-    if (e.fails < deadThreshold) return false;
-    final since = e.firstFailAt ?? e.at;
-    return DateTime.now().difference(since).inDays >= purgeAfterDays;
+    if (e == null) return true;
+    final age = DateTime.now().difference(e.at);
+    final dead = !e.ok && e.fails >= deadThreshold;
+    return dead
+        ? age.inHours >= deadRecheckHours
+        : age.inDays >= freshDays;
   }
 
   /// 某地址最近一次探测结果（null = 没探过 / 已过期）
@@ -229,9 +232,9 @@ class StreamProbe {
       for (final raw in ch.streamUrls) {
         final url = raw.trim();
         if (!_isProbeable(url) || !seen.add(url)) continue;
-        if (!force && lastResult(url) != null) continue; // 结果还新
-        // 已撤掉的台日常不再探（省流量）：要验证走手动「检测可用性」
-        if (!force && isPurged(url)) continue;
+        // 活台 3 天、失效台 12 小时复查一次（失效只是临时隐藏，
+        // 恢复了要尽快回到列表——清单里还有它就一直探下去）
+        if (!force && !_needsProbe(url)) continue;
         jobs.add(_ProbeJob(url, ch.userAgent, ch.httpReferer));
       }
     }
