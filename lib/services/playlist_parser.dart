@@ -169,12 +169,28 @@ class PlaylistParser {
     final channels = <Channel>[];
     String? pendingInfo;
     String? pendingGroup; // #EXTGRP:分组名
+    final pendingUrls = <String>[];
+
+    /// 一条 #EXTINF 之后可能连续跟多个地址：第一个是主源，其余是备用源。
+    /// 电台尤其需要（HLS 与 MP3 直连各有所长，主机限速时可自动切换）。
+    void flush() {
+      final info = pendingInfo;
+      if (info != null && pendingUrls.isNotEmpty) {
+        final channel =
+            _parseExtInf(info, List<String>.from(pendingUrls), pendingGroup);
+        if (channel != null) channels.add(channel);
+      }
+      pendingInfo = null;
+      pendingGroup = null;
+      pendingUrls.clear();
+    }
 
     for (final rawLine in lines) {
       final line = rawLine.trim();
       if (line.isEmpty) continue;
 
       if (line.startsWith('#EXTINF')) {
+        flush();
         pendingInfo = line;
       } else if (line.startsWith('#EXTGRP:')) {
         pendingGroup = line.substring('#EXTGRP:'.length).trim();
@@ -182,14 +198,8 @@ class PlaylistParser {
         // 流地址（规范化裸 host:port 地址；非法行跳过）
         final url = _asStreamUrl(line);
         if (url == null) continue;
-        // 一条 EXTINF 后可连续跟多个备用源，全部收下
         if (pendingInfo != null) {
-          final channel = _parseExtInf(pendingInfo, url, pendingGroup);
-          if (channel != null) channels.add(channel);
-          pendingInfo = null;
-          // group 保留，作用于后续无 EXTGRP 的条目更符合直觉，
-          // 但大多数源每条都有 group-title，这里在消费后清掉
-          pendingGroup = null;
+          if (!pendingUrls.contains(url)) pendingUrls.add(url);
         } else {
           final fallbackName =
               Uri.tryParse(url)?.pathSegments.lastOrNull ?? url;
@@ -209,12 +219,15 @@ class PlaylistParser {
         }
       }
     }
+    flush();
 
     return _groupChannels(channels);
   }
 
-  static Channel? _parseExtInf(String extInf, String url, String? extGroup) {
+  static Channel? _parseExtInf(
+      String extInf, List<String> urls, String? extGroup) {
     try {
+      final url = urls.first;
       final commaIdx = extInf.lastIndexOf(',');
       final name = commaIdx >= 0
           ? extInf.substring(commaIdx + 1).trim()
@@ -242,9 +255,11 @@ class PlaylistParser {
       final ua = (attrs['http-user-agent'] ?? '').trim();
 
       return Channel(
-        id: _genId(url, name),
+        // id 取**最后一个**地址：给某个台补了更快的首选源时，收藏/历史
+        // （按 id 存）不会因为首选地址变化而失联。单地址时与原来一致。
+        id: _genId(urls.last, name),
         name: name,
-        streamUrls: [url],
+        streamUrls: urls,
         logoUrl: logo,
         categoryId: groupTitle,
         groupTitle: groupTitle,

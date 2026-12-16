@@ -308,8 +308,8 @@ class PlayerController extends ChangeNotifier {
   Timer? _icyTitleTimer;
 
   /// 标题比声音早到一个缓冲垫的时间：延迟太小就会出现「上一首还在唱、
-  /// 标题已经跳了」。缓冲垫（电台）从 5 秒抬到 8 秒后，这里同步 3→6。
-  static const _icyTitleDelay = Duration(seconds: 6);
+  /// 标题已经跳了」。缓冲垫回到用户设置（默认 5 秒），这里同步回 3 秒。
+  static const _icyTitleDelay = Duration(seconds: 3);
 
   /// 读取器代际：换台时旧连接迟到的标题直接丢弃
   int _icyGen = 0;
@@ -3166,16 +3166,13 @@ class PlayerController extends ChangeNotifier {
     // 电台（纯音频直播）单独一档：见下方 radio 分支。
     final rawUrl = channel.streamUrls[_sourceIndex].toLowerCase();
     final isHls = rawUrl.contains('.m3u8') || rawUrl.contains('.m3u');
-    // 电台：不投屏、纯音频直播。没有进度条/seek，多几秒延迟用户无感，
-    // 但缓冲垫越厚，网络抖动时越不容易断声——垫底 8 秒（比用户设置更
-    // 小时也按 8 秒）。配套把 avio 读超时压到 5 秒（见下方 rwTimeoutUs）：
-    // 断流时读超时先到、立刻重连，缓冲垫还没耗光就接上了，听不出来。
-    // 老配置是「缓冲 5 秒 + 读超时 15 秒」，一停流要干等十几秒才重连，
-    // 用户听到的就是十几秒静音（反馈的「电台很卡」）。
+    // 电台（纯音频直播）单独一档：连续流沿用用户设置的缓冲；HLS 见下。
     final radio = channel.isRadio && !_isCasting;
     var bufSecs = _settings.bufferSeconds;
-    if (radio) {
-      if (bufSecs < 8) bufSecs = 8;
+    if (radio && isHls) {
+      // HLS 直播分片动辄 7~10 秒：缓冲上限比一片还小的话，播放器会一直
+      // 贴着分片边界跑，网络稍抖就断。电台没有进度条，垫到 20 秒无感。
+      if (bufSecs < 20) bufSecs = 20;
     } else if (_isCasting) {
       if (isHls) {
         if (bufSecs > 10) bufSecs = 10;
@@ -3183,8 +3180,10 @@ class PlayerController extends ChangeNotifier {
         bufSecs = 30;
       }
     }
-    // avio 读超时（微秒，ffmpeg 约定）：电台 5 秒，其余 15 秒
-    final rwTimeoutUs = radio ? 5000000 : 15000000;
+    // 读超时保持 15 秒：v2.4.23 曾给电台压到 5 秒，属于误判，已回退——
+    // HLS 等下一个分片时本来就可能长时间没有数据到达，5 秒会被判成断流，
+    // 表现正是「突然失效 / 反复卡」。
+    const rwTimeoutUs = 15000000;
 
     // 频道声明的自定义 UA（M3U http-user-agent）：部分源（如 APTV）
     // 必须带指定 UA，否则返回 404/广告。fvp 经 ffmpeg 透传 HTTP 头。
