@@ -56,6 +56,9 @@ class RadioHlsProxy {
   static final Map<int, String> _urlById = <int, String>{};
   static int _nextId = 0;
 
+  /// 幽灵视频轨只记一次日志（每片都记会把日志刷满）
+  static bool _ghostLogged = false;
+
   /// 内存 LRU：key = 分片序号，value = 分片字节
   static final LinkedHashMap<int, Uint8List> _cache =
       LinkedHashMap<int, Uint8List>();
@@ -128,6 +131,7 @@ class RadioHlsProxy {
     _referer = '';
     _pendingPlaylist = null;
     liveTsUrl = '';
+    _ghostLogged = false;
     _idByUrl.clear();
     _urlById.clear();
     _nextId = 0;
@@ -452,7 +456,7 @@ class RadioHlsProxy {
             nextSeq++; // 坏片/超时片：跳过，继续后面
             continue;
           }
-          res.add(data);
+          res.add(_stripGhostVideo(data));
           await res.flush();
           nextSeq++;
           wrote++;
@@ -472,6 +476,122 @@ class RadioHlsProxy {
       } catch (_) {}
       CastLog.write('radio ts stream end segs=$wrote');
     }
+  }
+
+  /// 计算 MPEG-2 节目表的 CRC32（多项式 0x04C11DB7，无初值异或）
+  static int _crc32Mpeg(Uint8List b, int start, int end) {
+    var crc = 0xFFFFFFFF;
+    for (var i = start; i < end; i++) {
+      crc ^= (b[i] & 0xFF) << 24;
+      for (var k = 0; k < 8; k++) {
+        crc = (crc & 0x80000000) != 0
+            ? ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF
+            : (crc << 1) & 0xFFFFFFFF;
+      }
+    }
+    return crc & 0xFFFFFFFF;
+  }
+
+  /// 摘掉 PMT 里「声明了却没有数据」的幽灵视频轨。
+  ///
+  /// 实测蜻蜓电台的 TS：PMT 写了 `1B`(H.264) PID 256，`PCR_PID` 也指向
+  /// 256，但整段 382 个包一个 256 都没有（380 个是 AAC PID 257）。
+  /// 内核因此既等不到视频首帧、也拿不到 PCR 时钟，表现是**既不报错也不
+  /// 起播**（连续 10 次 × 12 秒，pos=0 / playing=false / err=false）——
+  /// 换成连续 TS 出口后症状一模一样，说明卡的就是这张表。
+  ///
+  /// 处理：该视频 PID 在本段里确实零包时，重写 PMT 只留音频，并把
+  /// `PCR_PID` 置 0x1FFF（无 PCR），重算 CRC。真有视频数据的段原样返回。
+  static Uint8List _stripGhostVideo(Uint8List seg) {
+    final out = Uint8List.fromList(seg);
+    final pidCount = <int, int>{};
+    var pmtPacketAt = -1;
+    var pmtPayloadAt = -1;
+    var secAt = -1;
+    var i = 0;
+    while (i + 188 <= out.length) {
+      if (out[i] != 0x47) {
+        i++;
+        continue;
+      }
+      final pid = ((out[i + 1] & 0x1F) << 8) | out[i + 2];
+      pidCount[pid] = (pidCount[pid] ?? 0) + 1;
+      final pusi = (out[i + 1] & 0x40) != 0;
+      final afc = (out[i + 3] >> 4) & 0x03;
+      var p = i + 4;
+      if (afc == 2 || afc == 3) p += 1 + out[i + 4];
+      if (pusi && pmtPacketAt < 0 && p + 1 < i + 188 && out[p + 1] == 0x02) {
+        final s = p + 1 + out[p];
+        final len = ((out[s + 1] & 0x0F) << 8) | out[s + 2];
+        if (len > 9 && s + 3 + len <= i + 188) {
+          pmtPacketAt = i;
+          pmtPayloadAt = p;
+          secAt = s;
+        }
+      }
+      i += 188;
+    }
+    if (pmtPacketAt < 0 || secAt < 0) return out;
+    final secLen = ((out[secAt + 1] & 0x0F) << 8) | out[secAt + 2];
+    final secEnd = secAt + 3 + secLen; // CRC 之后
+    final pil = ((out[secAt + 10] & 0x0F) << 8) | out[secAt + 11];
+    var q = secAt + 12 + pil;
+    final videoPids = <int>[];
+    final keep = <List<int>>[]; // [stream_type, pid]
+    while (q + 5 <= secEnd - 4) {
+      final st = out[q];
+      final epid = ((out[q + 1] & 0x1F) << 8) | out[q + 2];
+      final esil = ((out[q + 3] & 0x0F) << 8) | out[q + 4];
+      if (st == 0x01 || st == 0x02 || st == 0x1B || st == 0x24) {
+        videoPids.add(epid);
+      } else {
+        keep.add(<int>[st, epid]);
+      }
+      q += 5 + esil;
+    }
+    if (videoPids.isEmpty || keep.isEmpty) return out;
+    for (final vp in videoPids) {
+      if ((pidCount[vp] ?? 0) > 0) return out; // 真有视频：不动
+    }
+    // 重写 PMT：只留音频，PCR 置「无」
+    final newLen = 13 + 5 * keep.length;
+    final s = secAt;
+    out[pmtPayloadAt] = 0; // pointer_field
+    var w = pmtPayloadAt + 1;
+    out[w++] = 0x02;
+    out[w++] = 0xB0 | ((newLen >> 8) & 0x0F);
+    out[w++] = newLen & 0xFF;
+    out[w++] = out[secAt + 3]; // program_number 高字节（沿用原节目号）
+    out[w++] = out[secAt + 4];
+    out[w++] = 0xC1;
+    out[w++] = 0x00;
+    out[w++] = 0x00;
+    out[w++] = 0x1F; // PCR_PID = 0x1FFF（无 PCR）
+    out[w++] = 0xFF;
+    out[w++] = 0xF0; // program_info_length = 0
+    out[w++] = 0x00;
+    for (final e in keep) {
+      out[w++] = e[0];
+      out[w++] = 0xE0 | ((e[1] >> 8) & 0x1F);
+      out[w++] = e[1] & 0xFF;
+      out[w++] = 0xF0;
+      out[w++] = 0x00;
+    }
+    final crc = _crc32Mpeg(out, s, w);
+    out[w++] = (crc >> 24) & 0xFF;
+    out[w++] = (crc >> 16) & 0xFF;
+    out[w++] = (crc >> 8) & 0xFF;
+    out[w++] = crc & 0xFF;
+    // 余下填充 0xFF，保持包长 188
+    final pktEnd = pmtPacketAt + 188;
+    while (w < pktEnd) {
+      out[w++] = 0xFF;
+    }
+    if (_ghostLogged) return out;
+    _ghostLogged = true;
+    CastLog.write('radio ts strip ghost video pids=$videoPids '
+        'keep=${keep.map((e) => e[1]).toList()}');
+    return out;
   }
 
   // ==================== /seg/<n> ====================
