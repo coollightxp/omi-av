@@ -3333,6 +3333,11 @@ class PlayerController extends ChangeNotifier {
     // 注意：只有交给内核的地址换成 127.0.0.1，UI/EPG/记录/收藏仍用原始
     // 地址；代理起不来或不支持（如 BYTERANGE 清单）时 start() 返回原地址。
     var playUrl = streamUrl;
+    // 电台改走代理的「连续 TS」出口（见 RadioHlsProxy._serveLiveTs）：
+    // 内核对纯音频 HLS 不起播，但把分片首尾相接后就是一路普通 TS 直播流，
+    // 内核按普通流处理即可。此时地址不再是 HLS，格式提示与起播超时都
+    // 要按「普通流」来算。
+    var continuousTs = false;
     if (isHls && !_isCasting) {
       playUrl = await RadioHlsProxy.start(
         streamUrl,
@@ -3342,13 +3347,17 @@ class PlayerController extends ChangeNotifier {
       // 起代理期间用户已切台：本代作废
       if (gen != _playGeneration) return;
       // 电台 HLS 在本机代理不起来（清单拉不到 / 源站拒绝）：与其白等一个
-      // 必然失败的起播超时（25 秒），不如立刻换下一个源（通常是原 MP3）。
+      // 必然失败的起播超时，不如立刻换下一个源（通常是原 MP3）。
       // 用户实测：双源台「第一个源连不上」卡很久，就是卡在这一步。
       if (radio && !RadioHlsProxy.lastStartOk && hasNextSource) {
         CastLog.write('radio hls unavailable, skip to next source '
             'host=${Uri.tryParse(streamUrl)?.host ?? ''}');
         await nextSource();
         return;
+      }
+      if (radio && RadioHlsProxy.liveTsUrl.isNotEmpty) {
+        playUrl = RadioHlsProxy.liveTsUrl;
+        continuousTs = true;
       }
     }
     final path = (Uri.tryParse(streamUrl)?.path ?? '').toLowerCase();
@@ -3379,7 +3388,8 @@ class PlayerController extends ChangeNotifier {
     };
     String? formatHint;
     if (ext == 'm3u8' || ext == 'm3u') {
-      formatHint = 'hls';
+      // 连续 TS 出口给内核的是普通 mpegts（不是 HLS），别再按 HLS 解
+      formatHint = continuousTs ? null : 'hls';
     } else if (ext == 'mpd') {
       formatHint = 'dash';
     } else if (!knownMediaExt.contains(ext)) {
@@ -3425,7 +3435,7 @@ class PlayerController extends ChangeNotifier {
     if (_isCasting) {
       initTimeout =
           isHls ? const Duration(seconds: 45) : const Duration(seconds: 15);
-    } else if (radio && isHls) {
+    } else if (radio && isHls && !continuousTs) {
       // 电台 HLS：能播的内核一般秒开。实测某台连续 10 次都是「等满 12 秒
       // 仍然 pos=0 / playing=false / err=false」——内核既不报错也不起播，
       // 再等下去只是白等，所以 6 秒判死，早点换到能播的备用源。

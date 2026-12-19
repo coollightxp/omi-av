@@ -37,6 +37,15 @@ class RadioHlsProxy {
   /// 走不通，直接换下一个源」，而不是白等一个必然失败的起播超时。
   static bool lastStartOk = false;
 
+  /// 连续流地址（`/live.ts`），[start] 成功且清单可代理时非空。
+  ///
+  /// 电台专用：本机内核（MDK）对「纯音频 HLS」既不报错也不起播（实测
+  /// 连续 10 次 × 12 秒都是 pos=0 / playing=false / err=false），而同
+  /// 一路分片本身很快（实测 133KB/s）；直连 mp3 又被源站限速到几乎
+  /// 不发货。于是绕开 HLS 解封装：代理按清单顺序把 .ts 分片首尾相接
+  /// 写进一个永不结束的响应，内核拿到的就是一路普通 MPEG-TS 直播流。
+  static String liveTsUrl = '';
+
   static HttpServer? _server;
   static String _playlistUrl = '';
   static String _userAgent = '';
@@ -101,6 +110,7 @@ class RadioHlsProxy {
       }
       _pendingPlaylist = probe.text;
       lastStartOk = true;
+      liveTsUrl = 'http://127.0.0.1:${s.port}/live.ts';
       return 'http://127.0.0.1:${s.port}/live.m3u8';
     } catch (e) {
       CastLog.write('radio hls proxy start FAILED: $e');
@@ -117,6 +127,7 @@ class RadioHlsProxy {
     _userAgent = '';
     _referer = '';
     _pendingPlaylist = null;
+    liveTsUrl = '';
     _idByUrl.clear();
     _urlById.clear();
     _nextId = 0;
@@ -137,6 +148,8 @@ class RadioHlsProxy {
     try {
       if (path == '/live.m3u8' || path == '/live.m3u') {
         await _servePlaylist(req);
+      } else if (path == '/live.ts') {
+        await _serveLiveTs(req);
       } else if (path.startsWith('/seg/')) {
         await _serveSegment(req, path.substring('/seg/'.length));
       } else {
@@ -328,6 +341,137 @@ class RadioHlsProxy {
       _idByUrl.removeWhere((k, v) => !used.contains(v));
     }
     return out.toString();
+  }
+
+  // ==================== /live.ts（连续 TS 直播流） ====================
+
+  /// 拉远端清单原文（不改写）。失败返回 null。
+  static Future<({String text, Uri base})?> _fetchRaw() async {
+    final target = _playlistUrl;
+    if (target.isEmpty) return null;
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 8);
+    try {
+      final uri = Uri.parse(target);
+      final outReq = await client.getUrl(uri);
+      _applyHeaders(outReq);
+      final outResp =
+          await outReq.close().timeout(const Duration(seconds: 12));
+      if (outResp.statusCode != HttpStatus.ok) return null;
+      final raw = await outResp
+          .transform(utf8.decoder)
+          .join()
+          .timeout(const Duration(seconds: 12));
+      final head = raw.startsWith('\uFEFF') ? raw.substring(1) : raw;
+      if (_playlistUrl != target) return null;
+      return (text: head, base: uri);
+    } catch (_) {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  static int _mediaSequenceOf(String text) {
+    for (final line in text.split('\n')) {
+      final t = line.trim();
+      if (t.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+        return int.tryParse(
+                t.substring('#EXT-X-MEDIA-SEQUENCE:'.length).trim()) ??
+            0;
+      }
+    }
+    return 0;
+  }
+
+  static List<String> _segmentUrls(String text, Uri base) {
+    final out = <String>[];
+    for (final rawLine in text.split('\n')) {
+      final t = rawLine.trim();
+      if (t.isEmpty || t.startsWith('#')) continue;
+      try {
+        out.add(base.resolve(t).toString());
+      } catch (_) {}
+    }
+    return out;
+  }
+
+  /// 把分片按序拼成一路永不结束的 MPEG-TS 响应。
+  ///
+  /// 首包从清单**倒数第 3 片**开始：既贴上直播边界，又留 2 片余量顶住
+  /// 网络抖动；之后按 `#EXT-X-MEDIA-SEQUENCE` 逐片往后接，清单滚过就
+  /// 重拉。单片失败只跳过、不重试，绝不因为一片坏片把整路流卡死。
+  /// `await flush()` 提供背压：内核不读时我们自然停住，不会把分片
+  /// 无限堆在内存里。
+  static Future<void> _serveLiveTs(HttpRequest req) async {
+    if (_playlistUrl.isEmpty) {
+      await _closeQuietly(req.response, HttpStatus.notFound);
+      return;
+    }
+    final res = req.response;
+    try {
+      res.statusCode = HttpStatus.ok;
+      res.headers.set(HttpHeaders.contentTypeHeader, 'video/mp2t');
+      res.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
+    } catch (_) {}
+    CastLog.write('radio ts stream start');
+    var nextSeq = -1;
+    var wrote = 0;
+    try {
+      while (true) {
+        final raw = await _fetchRaw();
+        if (raw == null) {
+          if (wrote == 0) {
+            await _closeQuietly(res, HttpStatus.badGateway);
+            return;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 500));
+          continue;
+        }
+        // 换台/停代理（_playlistUrl 被清空）：结束本路流
+        if (_playlistUrl.isEmpty) break;
+        final seq = _mediaSequenceOf(raw.text);
+        final urls = _segmentUrls(raw.text, raw.base);
+        if (urls.isEmpty) {
+          await Future<void>.delayed(const Duration(seconds: 1));
+          continue;
+        }
+        if (nextSeq < 0) {
+          final start = urls.length > 3 ? urls.length - 3 : 0;
+          nextSeq = seq + start;
+          CastLog.write('radio ts stream from seg=${nextSeq - seq}/'
+              '${urls.length}');
+        }
+        if (nextSeq < seq) nextSeq = seq; // 落后太多：跳到最旧一片
+        var progressed = false;
+        while (nextSeq <= seq + urls.length - 1) {
+          final idx = nextSeq - seq;
+          if (idx < 0 || idx >= urls.length) break;
+          final data = await _fetchSegment(urls[idx]);
+          if (data == null) {
+            nextSeq++; // 坏片/超时片：跳过，继续后面
+            continue;
+          }
+          res.add(data);
+          await res.flush();
+          nextSeq++;
+          wrote++;
+          progressed = true;
+          if (_playlistUrl.isEmpty) break;
+        }
+        if (!progressed) {
+          // 已追平清单末尾：等下一批分片生成
+          await Future<void>.delayed(const Duration(milliseconds: 400));
+        }
+      }
+    } catch (_) {
+      // 客户端断开 / 写失败：正常收尾
+    } finally {
+      try {
+        await res.close();
+      } catch (_) {}
+      CastLog.write('radio ts stream end segs=$wrote');
+    }
   }
 
   // ==================== /seg/<n> ====================
