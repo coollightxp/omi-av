@@ -4030,14 +4030,16 @@ class _PlayerScreenState extends State<PlayerScreen> with WindowListener {
     // 不能用 state==playing 拦截，否则左右点击永远呼不出面板；
     // 暂停/出错中也允许呼出（出错时要能点面板上的「重载频道」自救，
     // 遥控器长按 OK 在暂停时同样要看进度/恢复播放）。
+    // 起播/重试中同样必须放行：电台连续失败进入自动重试时，_state 停在
+    // loading，旧逻辑直接 return，用户点屏幕毫无反应，连「线路 1/3」
+    // 有多少条备用源都看不到（2026-12 安卓实测）。
     // 投屏中/投屏等待时本地没有播放会话，state 可能已回落，
     // 但底栏是唯一能「断开投屏」的入口，必须放行
     if (!c.webPageActive &&
         !c.isCasting &&
         !c.castWaiting &&
-        c.state != PlayerState.playing &&
-        c.state != PlayerState.paused &&
-        c.state != PlayerState.error) {
+        !c.awaitingChannelPick &&
+        (c.state == PlayerState.idle || c.state == PlayerState.ended)) {
       return;
     }
     setState(() {
