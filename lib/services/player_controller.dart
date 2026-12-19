@@ -2206,6 +2206,27 @@ class PlayerController extends ChangeNotifier {
   bool get hasPrevSource => _webPageActive || _sourceIndex > 0;
   bool get hasNextSource => _webPageActive || _sourceIndex < sourceCount - 1;
 
+  /// 蜻蜓 FM 的 `lhttp*.qtfm.cn/live/<id>/Nk.mp3` 被限速到约 1KB/s（播放
+  /// 必然断续），而同一 id 的 HLS 分片 `ls-hw.qtfm.cn/live/<id>/64k.m3u8`
+  /// 实测有上百 KB/s。这里把 HLS 插到首位，原地址保留为备用源。
+  /// 已经是 HLS、或不是蜻蜓地址的台原样返回。
+  static final RegExp _qtfmMp3Re = RegExp(
+    r'^https?://(?:lhttp(?:-hw)?\.qtfm\.cn|lhttp\.qingting\.fm|ls\.qingting\.fm)'
+    r'/live/(\d+)/\d+k\.mp3$',
+    caseSensitive: false,
+  );
+
+  static Channel _preferQtfmHls(Channel ch) {
+    if (!ch.isRadio || ch.isWebPage || ch.streamUrls.isEmpty) return ch;
+    final m = _qtfmMp3Re.firstMatch(ch.streamUrls.first.trim());
+    if (m == null) return ch;
+    final id = m.group(1);
+    if (id == null || id.isEmpty) return ch;
+    final hls = 'https://ls-hw.qtfm.cn/live/$id/64k.m3u8';
+    if (ch.streamUrls.contains(hls)) return ch;
+    return ch.copyWith(streamUrls: [hls, ...ch.streamUrls]);
+  }
+
   /// 播放指定频道（从第一个源开始，失败自动尝试下一个源）
   Future<void> playChannel(Channel channel) async {
     // 卡片上刚按了 ❌：这一瞬间正在飞的「下一台」不能把它拉回来。
@@ -2218,6 +2239,10 @@ class PlayerController extends ChangeNotifier {
     }
     // 手动切台 = 放弃等待投屏
     _clearCastWait();
+    // 蜻蜓系 MP3 直连被限速（实测 ~1KB/s，连 64kbps 都跑不满），而同一个
+    // 台 id 的 HLS 分片不限速。在线目录/自定义列表里拿到的常常是 mp3 那条，
+    // 这里统一把 HLS 提到首位，原 mp3 留作备用源（HLS 起不来还能退回去）。
+    channel = _preferQtfmHls(channel);
     // 全新内核会重新申请音频输出，之前的「路由失联」标记由本次起播解决
     _audioRebuildNeeded = false;
     // 内核录制绑定当前内核：换台/重播/重载都会重建内核，先把文件收尾，
