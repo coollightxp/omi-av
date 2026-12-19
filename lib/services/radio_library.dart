@@ -93,7 +93,8 @@ class RadioLibrary {
   static Channel toChannel(RadioStation s) => Channel(
         id: channelIdOf(s.id),
         name: s.name,
-        streamUrls: [s.url],
+        // 目录里同一个台的其它流地址一并作为节目源，播放页可切换
+        streamUrls: s.allUrls,
         logoUrl: s.favicon,
         categoryId: PlaylistSource.radioLibraryId,
         groupTitle: categoryName,

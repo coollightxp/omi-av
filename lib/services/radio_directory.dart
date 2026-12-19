@@ -135,27 +135,27 @@ class RadioDirectory {
             clickCount: (item['clickcount'] as num?)?.toInt() ?? 0,
           ));
         }
-        // 同名台去重（保留点击量最高的第一条，接口已按点击量倒序）。
+        // 同一个台只留一条，其余地址并成它的备用源（节目源里可切换）。
+        //
         // 只按字面名比不够：目录里同一个台常带 `(HL)`、`FM107.8` 之类
         // 尾巴，名字不同就漏过去了（实测搜「辽阳」会出四条同台）。
-        // 这里按「去掉括号/空格/ASCII 尾巴后相同」判定为同一个台。
-        final seen = <String>{};
-        final kept = <String>[];
+        // 以前是直接丢掉重复项，用户添进去就只剩一个源；现在合并——
+        // 搜索结果一条，添加后该台的节目源里能看到 HLS 与 mp3 两路。
         final uniq = <RadioStation>[];
         for (final s in out) {
           final key = _baseName(s.name);
           if (key.isEmpty) continue;
-          if (seen.contains(key)) continue;
-          var dup = false;
-          for (final k in kept) {
-            if (_sameStation(k, key)) {
-              dup = true;
+          var hit = -1;
+          for (var i = 0; i < uniq.length; i++) {
+            if (_sameStation(_baseName(uniq[i].name), key)) {
+              hit = i;
               break;
             }
           }
-          if (dup) continue;
-          seen.add(key);
-          kept.add(key);
+          if (hit >= 0) {
+            uniq[hit] = uniq[hit].withExtraUrl(s.url);
+            continue;
+          }
           uniq.add(s);
         }
         return uniq;
