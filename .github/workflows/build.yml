@@ -1035,49 +1035,24 @@ jobs:
           find "$HOME/.pub-cache" -path "*flutter_inappwebview_android-*/android/build.gradle" -print0 \
             | xargs -0 -r sed -i "s/proguard-android\.txt/proguard-android-optimize.txt/g"
 
-      - name: Cache Android keystore
-        id: ks-cache
-        uses: actions/cache@v4
-        with:
-          path: /home/runner/.android/omi.keystore
-          key: omi-keystore-v4-${{ runner.os }}
-
-      - name: Ensure stable keystore (validate secret; regenerate when corrupt)
+      # 签名证书必须固定：以前靠 Actions 缓存兜底，缓存被淘汰、或 main/tag 两个
+      # 发版工作流并发各自生成证书时，签名会漂移（每个版本都不同、无法覆盖安装）。
+      # 现在强制使用仓库 Secret，缺失/损坏直接失败，绝不再静默生成随机证书。
+      - name: Install stable keystore from secret
         run: |
           set -e
           KS="$HOME/.android/omi.keystore"
           mkdir -p "$HOME/.android"
-          validate_ks() {
-            keytool -list -keystore "$KS" -storepass android \
-              -alias androiddebugkey >/dev/null 2>&1
-          }
           SECRET_B64="${{ secrets.DEBUG_KEYSTORE_BASE64 }}"
-          if [ -n "$SECRET_B64" ]; then
-            printf '%s' "$SECRET_B64" | base64 -d > "$KS" || true
-            if validate_ks; then
-              echo "Using keystore from repository secret (stable signature)"
-            else
-              echo "::warning::Secret DEBUG_KEYSTORE_BASE64 已损坏（无法用 android/androiddebugkey 打开），将重新生成；请用本次日志末尾的新值更新 Secret"
-              SECRET_B64=""
-            fi
-          fi
           if [ -z "$SECRET_B64" ]; then
-            if [ "${{ steps.ks-cache.outputs.cache-hit }}" = "true" ] && validate_ks; then
-              echo "Using cached keystore"
-            else
-              echo "Generating new stable keystore (签名与手机上现有版本不同，仍需卸载一次)"
-              rm -f "$KS"
-              keytool -genkey -v \
-                -keystore "$KS" \
-                -storepass android -alias androiddebugkey -keypass android \
-                -keyalg RSA -keysize 2048 -validity 10000 \
-                -dname "CN=Omi,O=Omi,C=CN"
-              # 输出新 base64：请更新 GitHub Secret，之后所有版本签名固定
-              echo "=== DEBUG_KEYSTORE_BASE64 (用此整行更新 GitHub Secret) ==="
-              base64 -w 0 "$KS"
-              echo ""
-              echo "=== END ==="
-            fi
+            echo "::error::缺少 Secret DEBUG_KEYSTORE_BASE64，拒绝生成随机签名证书（会导致每版签名不同）"
+            exit 1
+          fi
+          printf '%s' "$SECRET_B64" | base64 -d > "$KS"
+          if ! keytool -list -keystore "$KS" -storepass android \
+              -alias androiddebugkey >/dev/null 2>&1; then
+            echo "::error::DEBUG_KEYSTORE_BASE64 无法用 android/androiddebugkey 打开，请检查 Secret"
+            exit 1
           fi
           echo "Keystore 证书指纹（构建后 APK 必须与此一致）:"
           keytool -list -v -keystore "$KS" -storepass android \
@@ -2209,49 +2184,24 @@ jobs:
           find "$HOME/.pub-cache" -path "*flutter_inappwebview_android-*/android/build.gradle" -print0 \
             | xargs -0 -r sed -i "s/proguard-android\.txt/proguard-android-optimize.txt/g"
 
-      - name: Cache Android keystore
-        id: ks-cache
-        uses: actions/cache@v4
-        with:
-          path: /home/runner/.android/omi.keystore
-          key: omi-keystore-v4-${{ runner.os }}
-
-      - name: Ensure stable keystore (validate secret; regenerate when corrupt)
+      # 签名证书必须固定：以前靠 Actions 缓存兜底，缓存被淘汰、或 main/tag 两个
+      # 发版工作流并发各自生成证书时，签名会漂移（每个版本都不同、无法覆盖安装）。
+      # 现在强制使用仓库 Secret，缺失/损坏直接失败，绝不再静默生成随机证书。
+      - name: Install stable keystore from secret
         run: |
           set -e
           KS="$HOME/.android/omi.keystore"
           mkdir -p "$HOME/.android"
-          validate_ks() {
-            keytool -list -keystore "$KS" -storepass android \
-              -alias androiddebugkey >/dev/null 2>&1
-          }
           SECRET_B64="${{ secrets.DEBUG_KEYSTORE_BASE64 }}"
-          if [ -n "$SECRET_B64" ]; then
-            printf '%s' "$SECRET_B64" | base64 -d > "$KS" || true
-            if validate_ks; then
-              echo "Using keystore from repository secret (stable signature)"
-            else
-              echo "::warning::Secret DEBUG_KEYSTORE_BASE64 已损坏（无法用 android/androiddebugkey 打开），将重新生成；请用本次日志末尾的新值更新 Secret"
-              SECRET_B64=""
-            fi
-          fi
           if [ -z "$SECRET_B64" ]; then
-            if [ "${{ steps.ks-cache.outputs.cache-hit }}" = "true" ] && validate_ks; then
-              echo "Using cached keystore"
-            else
-              echo "Generating new stable keystore (签名与手机上现有版本不同，仍需卸载一次)"
-              rm -f "$KS"
-              keytool -genkey -v \
-                -keystore "$KS" \
-                -storepass android -alias androiddebugkey -keypass android \
-                -keyalg RSA -keysize 2048 -validity 10000 \
-                -dname "CN=Omi,O=Omi,C=CN"
-              # 输出新 base64：请更新 GitHub Secret，之后所有版本签名固定
-              echo "=== DEBUG_KEYSTORE_BASE64 (用此整行更新 GitHub Secret) ==="
-              base64 -w 0 "$KS"
-              echo ""
-              echo "=== END ==="
-            fi
+            echo "::error::缺少 Secret DEBUG_KEYSTORE_BASE64，拒绝生成随机签名证书（会导致每版签名不同）"
+            exit 1
+          fi
+          printf '%s' "$SECRET_B64" | base64 -d > "$KS"
+          if ! keytool -list -keystore "$KS" -storepass android \
+              -alias androiddebugkey >/dev/null 2>&1; then
+            echo "::error::DEBUG_KEYSTORE_BASE64 无法用 android/androiddebugkey 打开，请检查 Secret"
+            exit 1
           fi
           echo "Keystore 证书指纹（构建后 APK 必须与此一致）:"
           keytool -list -v -keystore "$KS" -storepass android \
