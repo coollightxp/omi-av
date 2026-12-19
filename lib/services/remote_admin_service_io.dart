@@ -970,8 +970,40 @@ function renderPlayer(){
     html+=rangeCard('uiScale','界面缩放比例','电视上字太小看不全就调大',0.8,2.5,0.05,
       (typeof s.uiScale==='number'?s.uiScale:1),2,'x');
   }
-  html+='<div class="set-hint">修改即时生效并自动保存；设备上改的设置这里几秒内自动刷新。换台跳过关键词等请在设备上打开设置面板。</div>';
+  // 换台跳过：与设备上同一份关键词清单（命中即跳过，列表里仍可见）
+  var blKeys=state.blacklist||[];
+  html+='<div class="group-title">换台跳过</div>';
+  html+='<div class="card"><div class="card-head"><div class="name">换台跳过关键词</div></div>'
+    +'<div class="meta">命中关键词的频道/电台，上下换台时自动跳过；列表里仍然可见，手动点播不受影响</div>';
+  if(!blKeys.length){
+    html+='<div class="meta">还没有关键词：上下换台会依次停在每个频道</div>';
+  }else{
+    html+='<div class="acts">';
+    for(var bi=0;bi<blKeys.length;bi++){
+      html+='<button class="btn b2" style="margin:0 8px 8px 0" onclick="delBlacklist('+bi+')">'
+        +esc(blKeys[bi])+' ✕</button>';
+    }
+    html+='</div>';
+  }
+  html+='<div class="search-row"><input id="bl-q" placeholder="关键词，如：购物"'
+    +' onkeydown="if(event.key===\'Enter\'){event.preventDefault();addBlacklist()}">'
+    +'<button class="btn primary" onclick="addBlacklist()">添加</button></div></div>';
+  html+='<div class="set-hint">修改即时生效并自动保存；设备上改的设置这里几秒内自动刷新。网页诊断日志导出请在设备上打开设置面板。</div>';
   el('list').innerHTML=html;
+}
+function addBlacklist(){
+  var i=el('bl-q');
+  var k=(i&&i.value?i.value:'').trim().toLowerCase();
+  if(!k){toast('请输入关键词');return}
+  if(!state.blacklist)state.blacklist=[];
+  if(state.blacklist.indexOf(k)>=0){toast('这个关键词已经在了');return}
+  state.blacklist.push(k);
+  persist().then(function(){render();toast('已添加')});
+}
+function delBlacklist(i){
+  if(!state.blacklist||i<0||i>=state.blacklist.length)return;
+  state.blacklist.splice(i,1);
+  persist().then(function(){render();toast('已删除')});
 }
 
 // ==================== 系统 ====================
@@ -989,6 +1021,8 @@ function renderSystem(){
   html+='<div class="group-title">播放与网络</div>';
   html+=switchCard('showClock','显示时间','右上角一直显示实时系统时间');
   html+=switchCard('webEnabled','网页直播支持','关闭后重启不再加载 WebView2；不支持的系统可用它规避出错');
+  html+=switchCard('webLegacyRender','网页渲染兼容模式','默认关（混合合成，性能更好）。老盒子/安卓 9 网页直播整块黑屏时打开，改用传统视图；重新进入网页频道生效');
+  html+=switchCard('webHardwareAcceleration','网页硬件加速','默认开，仅 Android 生效。网页画面撕裂/绿屏/黑块时关掉改用软件渲染；重新进入网页频道生效');
   html+=switchCard('autoReloadStall','失败自动重载','网页卡死自动重载、直播失败自动重试；次数用尽提示链接失效');
   html+=choiceCard('retryTimes','自动重试次数','每个频道连续失败达到次数后判定链接失效',
     [[3,'3 次'],[5,'5 次'],[10,'10 次']], s.retryTimes||3);
@@ -1001,7 +1035,7 @@ function renderSystem(){
     [[0,'立即'],[60,'1 分'],[300,'5 分'],[600,'10 分'],[-1,'一直等']], s.castEndWaitSeconds||0);
   html+='<div class="group-title">手机管理</div>';
   html+=switchCard('remoteAdminEnabled','扫码管理开关','关掉后这个网页会立即断开；一般保持开启');
-  html+='<div class="set-hint">与设备上的设置面板双向同步（几秒内自动刷新）。导出网页诊断日志、换台跳过关键词等只能在设备上操作。</div>';
+  html+='<div class="set-hint">与设备上的设置面板双向同步（几秒内自动刷新）。导出网页诊断日志只能在设备上操作。</div>';
   el('list').innerHTML=html;
 }
 
@@ -1109,7 +1143,8 @@ setInterval(function(){
   var a=document.activeElement;
   if(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'))return;
   fetch('/api/snapshot').then(function(r){return r.json()}).then(function(d){
-    if(!state||JSON.stringify(state.settings)!==JSON.stringify(d.settings)){
+    if(!state||JSON.stringify(state.settings)!==JSON.stringify(d.settings)
+      ||JSON.stringify(state.blacklist)!==JSON.stringify(d.blacklist)){
       state=d;render();
     }
   }).catch(function(){});

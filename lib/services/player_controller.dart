@@ -1260,6 +1260,8 @@ class PlayerController extends ChangeNotifier {
         'current':
             sourceManager.currentPlaylistId == PlaylistSource.builtinRadioId,
       },
+      // 换台跳过关键词：与设备设置面板里同一份清单（网页端可增删）
+      'blacklist': ChannelBlacklist.keywords,
       // 手机端设置：与设备「设置」面板一一对应（网页里改不动的
       // 只在设备上做，这里不出现）
       'settings': {
@@ -1561,6 +1563,25 @@ class PlayerController extends ChangeNotifier {
           bufferSeconds: buffer,
           preferredQuality: quality,
         ));
+      }
+    }
+    // 换台跳过关键词：网页端发回整份清单（已小写、有序），有变化才落库
+    final rawBlacklist = data['blacklist'];
+    if (rawBlacklist is List) {
+      await ChannelBlacklist.ensure();
+      final next = <String>[];
+      for (final e in rawBlacklist) {
+        if (e is! String) continue;
+        final k = e.trim().toLowerCase();
+        if (k.isNotEmpty && !next.contains(k)) next.add(k);
+      }
+      final curKeys = ChannelBlacklist.keywords;
+      if (next.length != curKeys.length ||
+          !next.every((k) => curKeys.contains(k))) {
+        await ChannelBlacklist.clear();
+        for (final k in next) {
+          await ChannelBlacklist.add(k);
+        }
       }
     }
     notifyListeners();
