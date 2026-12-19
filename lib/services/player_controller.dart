@@ -3240,14 +3240,15 @@ class PlayerController extends ChangeNotifier {
       // 预检期间用户已切台/结束投屏：本代作废
       if (gen != _playGeneration) return;
     }
-    // 电台 HLS 经本地代理（[RadioHlsProxy]）：蜻蜓源清单里的分片是协议
-    // 相对写法（//ls-hw-ot.qtfm.cn/live/336/64k-1.ts），部分内核解析不了；
-    // 且内核按顺序逐片拉，网络一抖就断在分片边界。代理把分片绝对化、
-    // 让分片走内存 LRU 并后台并行预取 3 片。
-    // 注意：只有交给内核的地址换成 127.0.0.1，UI/记录/收藏仍用原始地址；
-    // 代理起不来时 start() 返回原地址，不影响播放。
+    // HLS（电台与电视直播）经本地代理（[RadioHlsProxy]）：远端清单里的
+    // 分片常是协议相对写法（//host/x.ts），部分内核解析不了；且内核按顺序
+    // 逐片拉，网络一抖就断在分片边界。代理把分片绝对化、把密钥/初始化段
+    // 的 URI 绝对化，让分片走内存 LRU 并后台并行预取 3 片。
+    // 投屏不走这里（它有 CastStreamProxy），所以必须排除 _isCasting。
+    // 注意：只有交给内核的地址换成 127.0.0.1，UI/EPG/记录/收藏仍用原始
+    // 地址；代理起不来或不支持（如 BYTERANGE 清单）时 start() 返回原地址。
     var playUrl = streamUrl;
-    if (radio && isHls) {
+    if (isHls && !_isCasting) {
       playUrl = await RadioHlsProxy.start(
         streamUrl,
         userAgent: headers['User-Agent'] ?? '',
@@ -3301,7 +3302,7 @@ class PlayerController extends ChangeNotifier {
     // 视频与电台统一走 MDK。电台原本依赖 libmpv 的 ICY 曲目名，
     // 现在由 [IcyMetadataReader] 自己补（见起播成功后的启动逻辑）。
     final c = createOmiVideoBackend(
-      // 电台 HLS 此时已是本地代理地址（其余情况 playUrl == streamUrl）
+      // HLS 此时可能已是本地代理地址（其余情况 playUrl == streamUrl）
       url: Uri.parse(playUrl),
       // UA/Referer 由 fvp 经 ffmpeg 透传；Web 端直接给 video 元素
       headers: headers.isEmpty ? null : headers,

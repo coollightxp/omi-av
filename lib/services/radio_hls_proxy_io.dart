@@ -6,20 +6,24 @@ import 'dart:typed_data';
 
 import 'cast_log.dart';
 
-/// 电台 HLS 本地代理。
+/// 电台/电视 HLS 本地代理（类名沿用 `RadioHlsProxy`，现同时服务电视直播）。
 ///
-/// 动机（蜻蜓 FM 等电台源）：
-/// 1. 直播清单里的分片是**协议相对**写法（`//host/x.ts`），部分内核
+/// 动机：
+/// 1. 直播清单里的分片常是**协议相对**写法（`//host/x.ts`），部分内核
 ///    （ffmpeg/fvp 的 HLS demuxer）解析不了，直接报错或拉空；
 /// 2. 内核按顺序逐片拉取，网络稍抖就会在分片边界断流（缓冲永远贴边）。
 ///
 /// 经本地代理后：
 /// - `/live.m3u8` 每次请求都重新拉远端清单（直播清单会滚动），把非 `#`
-///   行规范成绝对地址，再改写成 `/seg/<序号>` 返回，标签原样保留；
+///   行规范成绝对地址，再改写成 `/seg/<序号>` 返回；`#EXT-X-KEY` /
+///   `#EXT-X-MAP` / `#EXT-X-SESSION-KEY` 的 `URI="..."` 只做绝对化
+///   （仍让内核直连远端取密钥/初始化段），其余标签原样保留；
 /// - `/seg/<n>` 命中内存 LRU 直接返回，未命中现拉；返回后后台并行预取
 ///   后面 3 片，让缓冲始终领先播放位置。
 ///
-/// 只在「电台 + HLS + 非投屏」时启用；起播失败一律回退原地址，绝不抛异常
+/// 适用范围：「HLS 且非投屏」（电台与电视直播，投屏有自己的代理）。
+/// 清单用了 `#EXT-X-BYTERANGE` 时**不代理**（同一 URL 多字节区间，整片
+/// 缓存会播错），起播直接回退原地址；任何失败都回退原地址，绝不抛异常
 /// 打断播放（与 [CastStreamProxy] 同一套「条件导入 + 本地 HttpServer」模式）。
 class RadioHlsProxy {
   /// 分片缓存上限：条数 / 字节数，任一超限即按 LRU 淘汰最旧的
@@ -47,16 +51,21 @@ class RadioHlsProxy {
   /// 正在预取中的分片序号（去重，避免同一片被拉多次）
   static final Set<int> _prefetching = <int>{};
 
-  /// 把电台 HLS 清单包装成本地代理地址。
+  /// 起播探测拿到的清单：留给内核的首次 `/live.m3u8` 直接用，
+  /// 免得「探测 + 内核首次拉取」把起播时间翻倍
+  static String? _pendingPlaylist;
+
+  /// 把 HLS 清单包装成本地代理地址。
   ///
   /// 返回给播放器用的地址（`http://127.0.0.1:<port>/live.m3u8`）；
-  /// 任何失败都返回 [playlistUrl] 原件，调用方不需要处理异常。
+  /// 任何失败（含清单不支持代理，如 BYTERANGE）都返回 [playlistUrl]
+  /// 原件，调用方不需要处理异常。
   static Future<String> start(
     String playlistUrl, {
     String userAgent = '',
     String referer = '',
   }) async {
-    // 单例：同时只有一路电台，先停掉上一次（换台/重载）
+    // 单例：同时只有一路直播，先停掉上一次（换台/重载）
     await stop();
     try {
       final s = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -68,9 +77,9 @@ class RadioHlsProxy {
       s.listen(_handle, onError: (Object _) {});
       final host = Uri.tryParse(_playlistUrl)?.host ?? '';
       CastLog.write('radio hls proxy listen 127.0.0.1:${s.port} <- $host');
-      // 起播前先探一次清单：远端拒绝（UA/防盗链/域名只对浏览器放开）时
-      // 直接回退直连，绝不让内核拿到一个必然 502 的本地地址。
-      // 探测复用正式请求的那条路径，顺带把首屏分片序号先登记好。
+      // 起播前先探一次清单：远端拒绝（UA/防盗链/域名只对浏览器放开）
+      // 或清单不支持代理时直接回退直连，绝不让内核拿到一个必然 502 的
+      // 本地地址
       final probe = await _fetchPlaylist().timeout(
         const Duration(seconds: 6),
         onTimeout: () => null,
@@ -80,6 +89,12 @@ class RadioHlsProxy {
         await stop();
         return playlistUrl;
       }
+      if (probe.skipReason != null) {
+        CastLog.write('proxy skip: ${probe.skipReason}');
+        await stop();
+        return playlistUrl;
+      }
+      _pendingPlaylist = probe.text;
       return 'http://127.0.0.1:${s.port}/live.m3u8';
     } catch (e) {
       CastLog.write('radio hls proxy start FAILED: $e');
@@ -95,6 +110,7 @@ class RadioHlsProxy {
     _playlistUrl = '';
     _userAgent = '';
     _referer = '';
+    _pendingPlaylist = null;
     _idByUrl.clear();
     _urlById.clear();
     _nextId = 0;
@@ -144,11 +160,30 @@ class RadioHlsProxy {
       await _closeQuietly(req.response, HttpStatus.notFound);
       return;
     }
-    final text = await _fetchPlaylist();
-    if (text == null) {
+    // 起播探测已经拉过一次：首次请求直接用它，起播不再多一个来回
+    final pending = _pendingPlaylist;
+    _pendingPlaylist = null;
+    final _PlaylistResult? result;
+    if (pending != null) {
+      result = _PlaylistResult.ok(pending);
+    } else {
+      result = await _fetchPlaylist();
+    }
+    if (result == null) {
       await _closeQuietly(req.response, HttpStatus.badGateway);
       return;
     }
+    final text = result.text;
+    if (text == null) {
+      CastLog.write('proxy skip: ${result.skipReason ?? 'unsupported'}');
+      await _closeQuietly(req.response, HttpStatus.badGateway);
+      return;
+    }
+    await _sendPlaylistText(req, text);
+  }
+
+  /// 以 HLS 清单的 Content-Type 输出文本（清单每次都要重新取，禁缓存）
+  static Future<void> _sendPlaylistText(HttpRequest req, String text) async {
     final body = utf8.encode(text);
     try {
       req.response.statusCode = HttpStatus.ok;
@@ -164,11 +199,13 @@ class RadioHlsProxy {
     }
   }
 
-  static Future<String?> _fetchPlaylist() async {
+  static Future<_PlaylistResult?> _fetchPlaylist() async {
+    final target = _playlistUrl;
+    if (target.isEmpty) return null;
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 8);
     try {
-      final uri = Uri.parse(_playlistUrl);
+      final uri = Uri.parse(target);
       final outReq = await client.getUrl(uri);
       _applyHeaders(outReq);
       final outResp =
@@ -183,7 +220,22 @@ class RadioHlsProxy {
           .transform(utf8.decoder)
           .join()
           .timeout(const Duration(seconds: 12));
-      return _rewritePlaylist(raw, uri);
+      // 慢响应期间已经换台/停代理：丢弃这次结果，别把旧台的分片序号
+      // 写进新一轮的映射（序号从 0 重来，写错会播到上一个台的片）
+      if (_playlistUrl != target) return null;
+      final head = raw.startsWith('\uFEFF') ? raw.substring(1) : raw;
+      // 后缀带 .m3u8/.m3u 但内容其实不是 HLS 清单（比如直接是一路音频流）：
+      // 代理会把它改坏，回退直连
+      if (!head.trimLeft().startsWith('#EXTM3U')) {
+        return const _PlaylistResult.skip('not-hls');
+      }
+      // 能力检查：BYTERANGE 用「同一个 URL + 不同字节区间」表示多个分片，
+      // 而我们的 /seg/<n> 是「一个 URL 一片、整段文件入缓存」，代理必然
+      // 把第 2 片之后的字节给错 → 不支持，交给 start() 回退直连
+      if (head.toUpperCase().contains('#EXT-X-BYTERANGE')) {
+        return const _PlaylistResult.skip('byterange');
+      }
+      return _PlaylistResult.ok(_rewritePlaylist(head, uri));
     } catch (e) {
       CastLog.write('radio hls proxy playlist FAILED: $e');
       return null;
@@ -192,16 +244,52 @@ class RadioHlsProxy {
     }
   }
 
+  /// 带 `URI="..."` 外部资源、需要做绝对化的标签。
+  /// 这些资源不改写成 `/seg/`，让内核直连远端去取（密钥/初始化段与
+  /// 分片缓存无关，代理反而容易出问题）。
+  static const List<String> _uriAttrTags = <String>[
+    '#EXT-X-KEY:',
+    '#EXT-X-MAP:',
+    '#EXT-X-SESSION-KEY:',
+  ];
+
+  static final RegExp _uriAttrRe = RegExp('URI="([^"]*)"');
+
+  /// 把 `URI="..."` 里的值按 [base] 解析成绝对地址，引号与其余属性不变。
+  static String _absolutizeUriAttrs(String line, Uri base) {
+    return line.replaceAllMapped(_uriAttrRe, (Match m) {
+      final raw = m.group(1) ?? '';
+      final whole = m.group(0) ?? '';
+      if (raw.isEmpty) return whole;
+      try {
+        return 'URI="${base.resolve(raw)}"';
+      } catch (_) {
+        return whole;
+      }
+    });
+  }
+
   /// 把非 `#` 行（分片/子清单地址）规范成绝对地址，并换成 `/seg/<序号>`。
   /// `#EXTINF`、`#EXT-X-MEDIA-SEQUENCE`、`#EXT-X-TARGETDURATION` 等标签
-  /// 原样保留，不自造标签。
+  /// 原样保留，不自造标签；只有 `#EXT-X-KEY` / `#EXT-X-MAP` /
+  /// `#EXT-X-SESSION-KEY` 的 `URI="..."` 会被绝对化（否则相对 URI 会被
+  /// 内核解析到 127.0.0.1 上，取密钥/初始化段必然 404）。
   static String _rewritePlaylist(String text, Uri base) {
+    // 少数源带 UTF-8 BOM：不去掉的话首行 `#EXTM3U` 会被当成分片地址
+    final src = text.startsWith('\uFEFF') ? text.substring(1) : text;
     final out = StringBuffer();
     final used = <int>{};
-    for (final rawLine in text.split('\n')) {
+    for (final rawLine in src.split('\n')) {
       final line = rawLine.trimRight();
-      if (line.trim().isEmpty || line.trimLeft().startsWith('#')) {
+      final trimmed = line.trimLeft();
+      if (trimmed.isEmpty) {
         out.writeln(line);
+        continue;
+      }
+      if (trimmed.startsWith('#')) {
+        final needsUri =
+            _uriAttrTags.any((String tag) => trimmed.startsWith(tag));
+        out.writeln(needsUri ? _absolutizeUriAttrs(line, base) : line);
         continue;
       }
       Uri? abs;
@@ -272,9 +360,18 @@ class RadioHlsProxy {
   /// 输出分片字节，然后触发后台预取（不阻塞本次响应）
   static Future<void> _sendSegment(
       HttpRequest req, int id, Uint8List bytes) async {
+    // 多码率清单（master playlist）的 variant 也是「非 # 行」，会走到这里。
+    // 子清单本身必须再重写一次，否则它的相对分片地址会被内核解析到
+    // 127.0.0.1 上必然 404。TS 片首字节是 0x47，不会误判。
+    final target = _urlById[id];
+    if (target != null && _isPlaylistBytes(bytes)) {
+      final text = utf8.decode(bytes, allowMalformed: true);
+      await _sendPlaylistText(req, _rewritePlaylist(text, Uri.parse(target)));
+      return;
+    }
     try {
       req.response.statusCode = HttpStatus.ok;
-      // 电台 HLS 分片是 MPEG-TS 封装的音频
+      // HLS 分片一般是 MPEG-TS 封装的音视频
       req.response.headers.set(HttpHeaders.contentTypeHeader, 'audio/mp2t');
       req.response.contentLength = bytes.length;
       req.response.add(bytes);
@@ -284,6 +381,23 @@ class RadioHlsProxy {
     }
     // 返回后触发后台预取：不 await，失败静默
     unawaited(_prefetchAhead(id));
+  }
+
+  /// 内容是否 HLS 清单（开头的 `#EXTM3U`，容忍 UTF-8 BOM）
+  static bool _isPlaylistBytes(Uint8List bytes) {
+    const sig = <int>[0x23, 0x45, 0x58, 0x54, 0x4D, 0x33, 0x55];
+    var start = 0;
+    if (bytes.length >= 3 &&
+        bytes[0] == 0xEF &&
+        bytes[1] == 0xBB &&
+        bytes[2] == 0xBF) {
+      start = 3;
+    }
+    if (bytes.length < start + sig.length) return false;
+    for (var i = 0; i < sig.length; i++) {
+      if (bytes[start + i] != sig[i]) return false;
+    }
+    return true;
   }
 
   /// 并行预取 [id] 之后的若干片（最多 [_kPrefetchAhead] 路并发、去重）。
@@ -369,4 +483,18 @@ class RadioHlsProxy {
       _cacheBytes -= removed.length;
     }
   }
+}
+
+/// 清单拉取结果：可代理时带重写后的文本，不可代理时带原因
+/// （目前只有 `byterange`）。网络/HTTP 失败仍用 `null` 表示。
+class _PlaylistResult {
+  const _PlaylistResult.ok(this.text) : skipReason = null;
+
+  const _PlaylistResult.skip(this.skipReason) : text = null;
+
+  /// 重写后的清单；[skipReason] 非空时为 null
+  final String? text;
+
+  /// 不支持代理的原因；可代理时为 null
+  final String? skipReason;
 }
