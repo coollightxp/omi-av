@@ -33,6 +33,10 @@ class RadioHlsProxy {
   /// 预取窗口：紧跟当前片之后最多 3 片，同时也是预取并发上限
   static const int _kPrefetchAhead = 3;
 
+  /// 上一次 [start] 是否真的代理起来了。调用方据此决定「这路 HLS 在本机
+  /// 走不通，直接换下一个源」，而不是白等一个必然失败的起播超时。
+  static bool lastStartOk = false;
+
   static HttpServer? _server;
   static String _playlistUrl = '';
   static String _userAgent = '';
@@ -67,6 +71,7 @@ class RadioHlsProxy {
   }) async {
     // 单例：同时只有一路直播，先停掉上一次（换台/重载）
     await stop();
+    lastStartOk = false;
     try {
       final s = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       _server = s;
@@ -95,6 +100,7 @@ class RadioHlsProxy {
         return playlistUrl;
       }
       _pendingPlaylist = probe.text;
+      lastStartOk = true;
       return 'http://127.0.0.1:${s.port}/live.m3u8';
     } catch (e) {
       CastLog.write('radio hls proxy start FAILED: $e');

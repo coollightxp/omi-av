@@ -3281,6 +3281,15 @@ class PlayerController extends ChangeNotifier {
       );
       // 起代理期间用户已切台：本代作废
       if (gen != _playGeneration) return;
+      // 电台 HLS 在本机代理不起来（清单拉不到 / 源站拒绝）：与其白等一个
+      // 必然失败的起播超时（25 秒），不如立刻换下一个源（通常是原 MP3）。
+      // 用户实测：双源台「第一个源连不上」卡很久，就是卡在这一步。
+      if (radio && !RadioHlsProxy.lastStartOk && hasNextSource) {
+        CastLog.write('radio hls unavailable, skip to next source '
+            'host=${Uri.tryParse(streamUrl)?.host ?? ''}');
+        await nextSource();
+        return;
+      }
     }
     final path = (Uri.tryParse(streamUrl)?.path ?? '').toLowerCase();
     final segName = path.split('/').isEmpty ? '' : path.split('/').last;
@@ -3357,11 +3366,10 @@ class PlayerController extends ChangeNotifier {
       initTimeout =
           isHls ? const Duration(seconds: 45) : const Duration(seconds: 15);
     } else if (radio && isHls) {
-      // 电台 HLS：起播要先拿主清单、再拿第一个分片，还要凑够预读，
-      // 按默认 5 秒经常来不及就被判超时→重试，用户感受就是「连好几次
-      // 才连上」。至少给 25 秒（网络好时几十毫秒就返回，不会真等满）。
+      // 电台 HLS：起播要先拿主清单、再拿第一个分片。走本地代理时很快；
+      // 万一没走成代理（下面会直接换源），也不该在这里耗满 25 秒。
       final s = _settings.sourceTimeoutSeconds.clamp(3, 60);
-      initTimeout = Duration(seconds: s < 25 ? 25 : s);
+      initTimeout = Duration(seconds: s < 12 ? 12 : s);
     } else {
       initTimeout =
           Duration(seconds: _settings.sourceTimeoutSeconds.clamp(3, 60));
