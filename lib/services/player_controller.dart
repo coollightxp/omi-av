@@ -3161,6 +3161,32 @@ class PlayerController extends ChangeNotifier {
     await playChannel(all[number - 1]);
   }
 
+  /// 日志用短地址：只留 host + 末段，避免整条 URL 把日志撑爆
+  static String _shortUrl(String url) {
+    final u = Uri.tryParse(url);
+    if (u == null) return url.length > 48 ? url.substring(0, 48) : url;
+    final segs = u.pathSegments.where((s) => s.isNotEmpty).toList();
+    final tail = segs.isEmpty ? '' : '/${segs.last}';
+    return '${u.host}$tail';
+  }
+
+  /// 日志用调用方：跳过本文件自身的栈帧，只留第一个外部帧
+  /// （`player_screen.dart:4232` 这样），排查「谁在周期性重启播放」时
+  /// 不用再靠猜。
+  static String _callerTag() {
+    try {
+      for (final line in StackTrace.current.toString().split('\n')) {
+        if (line.contains('player_controller.dart')) continue;
+        final m = RegExp(r'([\w./\\-]+\.dart:\d+:\d+)').firstMatch(line);
+        if (m != null) {
+          final s = m.group(1)!.replaceAll('\\', '/');
+          return s.split('/').last;
+        }
+      }
+    } catch (_) {}
+    return '-';
+  }
+
   /// 播放当前频道的当前源；初始化失败时自动尝试下一个源。
   /// 使用代际令牌防止并发调用（Stop→换片、快速切台）的迟到 initialize
   /// 覆盖当前播放器。
@@ -3176,6 +3202,15 @@ class PlayerController extends ChangeNotifier {
     }
     final gen = ++_playGeneration;
     _instanceBornAt = DateTime.now();
+    // 电台排障：以前日志里只有 proxy listen，看不出「谁、第几次」在重启，
+    // 「每 20 秒重载一次」只能靠猜。把源序号/代际/调用方一起写下来，
+    // 一次复现就能定位是超时换源还是外部重载。
+    final entryUrl = channel.streamUrls[_sourceIndex];
+    if (channel.isRadio) {
+      CastLog.write('radio src gen=$gen i=${_sourceIndex + 1}/'
+          '${channel.streamUrls.length} url=${_shortUrl(entryUrl)} '
+          'state=${_state.name} caller=${_callerTag()}');
+    }
     // 后台换台不要进 loading：卡片会跟着在「播放/暂停」之间闪一下，
     // 而且加载失败时用户看到的是一张不知道在干嘛的卡片。后台保持
     // 上一态直到真有结果（成功 → playing，失败 → 暂停等用户点）
@@ -3411,6 +3446,15 @@ class PlayerController extends ChangeNotifier {
       _state = PlayerState.playing;
       _userPaused = false;
       _systemPaused = false;
+      if (channel.isRadio) {
+        // 起播耗时是这次「20 秒循环」判定的核心数据：如果它逼近
+        // initTimeout（HLS 12 秒），说明超时阈值定得太紧——音频其实
+        // 已经起来了，只是 Dart 侧先放弃，被丢弃的实例继续出声，
+        // 与下一个实例叠成双声道卡顿。
+        CastLog.write('radio src OK '
+            '${DateTime.now().difference(_instanceBornAt!).inMilliseconds}ms '
+            'engine=${c.engine} url=${_shortUrl(entryUrl)}');
+      }
       // 电台：MDK/fvp 不暴露 ICY 曲目名，自己连一路元数据补齐
       // （通知栏/锁屏卡片、曲目历史、歌词锚点都读同一条 _lastMediaTitle）
       if (channel.isRadio && !_isCasting) {
@@ -3439,6 +3483,42 @@ class PlayerController extends ChangeNotifier {
       // 此时绝不能 pause/dispose——与在途初始化并发会让 fvp 直接崩溃
       // （0xc0000409）。该实例既不接管也不释放，任其自然结束
       debugPrint('源 ${_sourceIndex + 1}/$sourceCount 初始化超时');
+      if (channel.isRadio) {
+        CastLog.write('radio src TIMEOUT ${initTimeout.inSeconds}s '
+            'url=${_shortUrl(entryUrl)} next=$hasNextSource '
+            'pos=${c.value.position.inSeconds}s playing=${c.value.isPlaying} '
+            'err=${c.value.hasError}');
+      }
+      // 电台超时但内核其实已经在出声（位置已推进 / 状态为播放）：说明只是
+      // initialize 的完成比阈值晚到。旧逻辑把这个实例静默丢弃、换备用源、
+      // 再失败重试——被丢弃的实例并不会停（下面注释写明不释放），于是
+      // 一个接一个实例叠着放同一路电台，听感就是「每隔二十秒卡一下、还带
+      // 回音」，日志里则是 proxy 每隔固定时间重启一次。
+      // 这里直接接管这个已经在放的实例，不再换源、不再重试。
+      if (channel.isRadio && !_isCasting) {
+        final lateValue = c.value;
+        if (lateValue.isPlaying ||
+            lateValue.position.inMilliseconds > 300) {
+          CastLog.write('radio src late-adopt pos='
+              '${lateValue.position.inSeconds}s playing=${lateValue.isPlaying} '
+              'url=${_shortUrl(entryUrl)}');
+          _videoController = c;
+          _videoListenerClosure = closure;
+          _lastVideoIsPlaying = lateValue.isPlaying;
+          _state = PlayerState.playing;
+          _userPaused = false;
+          _systemPaused = false;
+          _lastError = null;
+          _autoRetryTimer?.cancel();
+          _autoRetryTimer = null;
+          _syncWakelock(playing: true);
+          unawaited(c.play().catchError((_) {}));
+          _startIcyReader(streamUrl, headers);
+          await _saveLastChannel();
+          notifyListeners();
+          return;
+        }
+      }
       if (_isCasting) {
         CastLog.write('cast init TIMEOUT ${initTimeout.inSeconds}s '
             'hls=$isHls host=${Uri.tryParse(streamUrl)?.host ?? ''}');
@@ -3478,6 +3558,9 @@ class PlayerController extends ChangeNotifier {
       if (_isCasting) {
         CastLog.write('cast init ERROR hls=$isHls '
             'host=${Uri.tryParse(streamUrl)?.host ?? ''}: $e');
+      }
+      if (channel.isRadio) {
+        CastLog.write('radio src ERROR url=${_shortUrl(entryUrl)}: $e');
       }
       // 自动尝试下一个源
       if (hasNextSource) {
@@ -3765,6 +3848,16 @@ class PlayerController extends ChangeNotifier {
       // 播放中途出错且无备用源：按设置自动重试，次数用尽判定链接失效
       _enterErrorOrRetry();
       return;
+    }
+    // 电台直播流被内核判成「播完了」（清单被当成有限列表走到尾部时
+    // 会置 isCompleted）：下面只处理投屏，电台会停在原地不出声。
+    // 先只记日志（这是排障用的观测点），确认真的出现再决定自愈方式。
+    if (!_isCasting &&
+        v.isCompleted &&
+        _state == PlayerState.playing &&
+        (_currentChannel?.isRadio ?? false)) {
+      CastLog.write('radio completed pos=${v.position.inSeconds}s '
+          'dur=${v.duration.inSeconds}s ch=${_currentChannel?.name ?? '-'}');
     }
     // 投屏点播内容正常播完：状态切到 ended（DLNA 上报 STOPPED），
     // 发送端据此知道视频结束。之后按「投屏播完后」设置处理：
@@ -4814,6 +4907,10 @@ class PlayerController extends ChangeNotifier {
         !_isCasting) {
       _autoReloadCount++;
       final n = _autoReloadCount;
+      if (_currentChannel?.isRadio ?? false) {
+        CastLog.write('radio retry $n/$total '
+            'ch=${_currentChannel?.name ?? '-'}');
+      }
       // 自动重试期间不再整屏进错误页：启动恢复/网络抖动时错误卡片会闪现
       // 一下又自己恢复（用户实测重进 App 闪「重试」后正常）。保持当前
       // 状态 + OSD 轻提示即可，次数用尽才进错误页等用户手动处理。
