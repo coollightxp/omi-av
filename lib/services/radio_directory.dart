@@ -6,6 +6,31 @@ import 'package:http/http.dart' as http;
 
 import '../models/radio_station.dart';
 
+/// 搜索/目录结果去重用的「台名主干」：
+/// 去掉括号里的补充说明、空白、首尾标点，并统一小写。
+/// 例：`辽阳交通文艺广播 (HL)` / `辽阳交通文艺广播FM107.8` →
+/// 都变成 `辽阳交通文艺广播`。
+String _baseName(String raw) {
+  var s = raw.toLowerCase();
+  s = s.replaceAll(RegExp(r'[\(（\[【].*?[\)）\]】]'), '');
+  s = s.replaceAll(RegExp(r'[\s\-_·.,，。、]+'), '');
+  return s;
+}
+
+/// 主干相同，或短的被长的「前缀包含」且多出来的只是括号/频率等
+/// ASCII 尾巴，就认为是同一个台。
+/// 只认 ASCII 尾巴：`中国之声` 与 `中国之声经济` 这种中文差别的台
+/// 不能被合并掉。
+bool _sameStation(String a, String b) {
+  if (a == b) return true;
+  final short = a.length <= b.length ? a : b;
+  final long = a.length <= b.length ? b : a;
+  if (short.isEmpty || short.length < 4) return false;
+  if (!long.startsWith(short)) return false;
+  final rest = long.substring(short.length);
+  return RegExp(r'^[\s\-_\(\)\[\]【】a-z0-9.]{0,16}$').hasMatch(rest);
+}
+
 /// 在线电台目录（Radio Browser）。
 ///
 /// 与 LX-FM 的做法一致：不在设置页常驻一个"电台源"，而是给一个
@@ -110,12 +135,27 @@ class RadioDirectory {
             clickCount: (item['clickcount'] as num?)?.toInt() ?? 0,
           ));
         }
-        // 同名台去重（保留点击量最高的第一条，接口已按点击量倒序）
+        // 同名台去重（保留点击量最高的第一条，接口已按点击量倒序）。
+        // 只按字面名比不够：目录里同一个台常带 `(HL)`、`FM107.8` 之类
+        // 尾巴，名字不同就漏过去了（实测搜「辽阳」会出四条同台）。
+        // 这里按「去掉括号/空格/ASCII 尾巴后相同」判定为同一个台。
         final seen = <String>{};
+        final kept = <String>[];
         final uniq = <RadioStation>[];
         for (final s in out) {
-          final key = s.name.trim().toLowerCase();
-          if (!seen.add(key)) continue;
+          final key = _baseName(s.name);
+          if (key.isEmpty) continue;
+          if (seen.contains(key)) continue;
+          var dup = false;
+          for (final k in kept) {
+            if (_sameStation(k, key)) {
+              dup = true;
+              break;
+            }
+          }
+          if (dup) continue;
+          seen.add(key);
+          kept.add(key);
           uniq.add(s);
         }
         return uniq;
