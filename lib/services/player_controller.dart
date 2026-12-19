@@ -138,6 +138,11 @@ class PlayerController extends ChangeNotifier {
   // DLNA 投屏接收服务（接收其它设备推送的视频）
   final DlnaService dlnaService = DlnaService();
   bool _isCasting = false;
+
+  /// 本次投屏的 HLS 是否为点播（清单带 #EXT-X-ENDLIST，或多码率主清单）。
+  /// 点播分片是已生成的完整文件，可以把缓冲上限放宽到 30 秒；
+  /// 直播仍保持 10 秒（滑动窗口填不满，设大了发送端会判定没就绪而断开）
+  bool _castHlsVod = false;
   /// 投屏互斥冷却：本机主动/被动结束投屏、回到直播或网页后的一小段时间内，
   /// 发送端的重连/残留投屏命令一律拒绝。否则「已回到本地播放，手机后台
   /// 又自动重连推一次」会把投屏重新盖上来，形成直播声 + 投屏声两路并存。
@@ -3326,7 +3331,7 @@ class PlayerController extends ChangeNotifier {
     // 投屏点播经本地中转代理：mdk 对视频号 CDN 的 Range 断点请求会挂死
     // （服务器接受但永不回数据，mpv 无此问题）。代理保证每请求全新连接
     // + 停滞 15 秒断开/重试，配合 avio.reconnect 实现 mpv 式断点续传。
-    // HLS 不走代理（m3u8 分片相对路径会破）。
+    // HLS 走下面的清单代理（m3u8 分片相对路径由代理绝对化）。
     if (_isCasting && !isHls) {
       final proxied = await CastStreamProxy.instance.wrapUrl(streamUrl);
       if (proxied != null) {
@@ -3346,11 +3351,17 @@ class PlayerController extends ChangeNotifier {
       // 预检期间用户已切台/结束投屏：本代作废
       if (gen != _playGeneration) return;
     }
-    // HLS（电台与电视直播）经本地代理（[RadioHlsProxy]）：远端清单里的
+    // 点播投屏放宽缓冲：分片是已生成的完整文件，预读 30 秒能顶住源站
+    // 偶发慢/断流（客户端自己播不卡、投过来一播一缓，主因就是缓冲只有
+    // 10 秒、贴着分片边界跑）；直播仍保持上面的 10 秒上限
+    if (_isCasting && isHls && _castHlsVod && bufSecs < 30) {
+      bufSecs = 30;
+      CastLog.write('cast hls vod buffer=${bufSecs}s');
+    }
+    // HLS（电台、电视直播、投屏点播）经本地代理（[RadioHlsProxy]）：远端
     // 分片常是协议相对写法（//host/x.ts），部分内核解析不了；且内核按顺序
     // 逐片拉，网络一抖就断在分片边界。代理把分片绝对化、把密钥/初始化段
     // 的 URI 绝对化，让分片走内存 LRU 并后台并行预取 3 片。
-    // 投屏不走这里（它有 CastStreamProxy），所以必须排除 _isCasting。
     // 注意：只有交给内核的地址换成 127.0.0.1，UI/EPG/记录/收藏仍用原始
     // 地址；代理起不来或不支持（如 BYTERANGE 清单）时 start() 返回原地址。
     var playUrl = streamUrl;
@@ -3359,7 +3370,7 @@ class PlayerController extends ChangeNotifier {
     // 内核按普通流处理即可。此时地址不再是 HLS，格式提示与起播超时都
     // 要按「普通流」来算。
     var continuousTs = false;
-    if (isHls && !_isCasting) {
+    if (isHls) {
       playUrl = await RadioHlsProxy.start(
         streamUrl,
         userAgent: headers['User-Agent'] ?? '',
@@ -3367,18 +3378,27 @@ class PlayerController extends ChangeNotifier {
       );
       // 起代理期间用户已切台：本代作废
       if (gen != _playGeneration) return;
-      // 电台 HLS 在本机代理不起来（清单拉不到 / 源站拒绝）：与其白等一个
-      // 必然失败的起播超时，不如立刻换下一个源（通常是原 MP3）。
-      // 用户实测：双源台「第一个源连不上」卡很久，就是卡在这一步。
-      if (radio && !RadioHlsProxy.lastStartOk && hasNextSource) {
-        CastLog.write('radio hls unavailable, skip to next source '
+      if (!_isCasting) {
+        // 电台 HLS 在本机代理不起来（清单拉不到 / 源站拒绝）：与其白等一个
+        // 必然失败的起播超时，不如立刻换下一个源（通常是原 MP3）。
+        // 用户实测：双源台「第一个源连不上」卡很久，就是卡在这一步。
+        if (radio && !RadioHlsProxy.lastStartOk && hasNextSource) {
+          CastLog.write('radio hls unavailable, skip to next source '
+              'host=${Uri.tryParse(streamUrl)?.host ?? ''}');
+          await nextSource();
+          return;
+        }
+        if (radio && RadioHlsProxy.liveTsUrl.isNotEmpty) {
+          playUrl = RadioHlsProxy.liveTsUrl;
+          continuousTs = true;
+        }
+      } else {
+        // 投屏 HLS 同走清单代理：分片改写成 /seg/<n> 后，代理在后台并行
+        // 预取后 3 片（等价客户端播放器自己的预读），弱源单连接被限速也
+        // 能靠并发顶住。起不来（BYTERANGE 清单等）时 start 已回退原地址。
+        CastLog.write('cast hls proxy='
+            '${RadioHlsProxy.lastStartOk ? 'on' : 'off'} '
             'host=${Uri.tryParse(streamUrl)?.host ?? ''}');
-        await nextSource();
-        return;
-      }
-      if (radio && RadioHlsProxy.liveTsUrl.isNotEmpty) {
-        playUrl = RadioHlsProxy.liveTsUrl;
-        continuousTs = true;
       }
     }
     final path = (Uri.tryParse(streamUrl)?.path ?? '').toLowerCase();
@@ -3670,6 +3690,7 @@ class PlayerController extends ChangeNotifier {
   Future<({String url, String ua})?> _preflightCastHls(
       String url, Map<String, String> headers) async {
     final host = Uri.tryParse(url)?.host ?? '';
+    _castHlsVod = false;
     final baseUa = headers['User-Agent'] ?? '';
     // 源已声明 UA（URL 后缀解析出来的）就按它来，不擅自替换
     final tries = <String>[
@@ -3698,6 +3719,13 @@ class PlayerController extends ChangeNotifier {
           return null;
         }
         if (t.startsWith('#EXTM3U')) {
+          // 点播清单带 ENDLIST（整片已生成），主清单通常是影视聚合源的点播
+          // 多码率入口；两者都给 30 秒缓冲，纯直播清单保持 10 秒
+          final isMaster = t.contains('#EXT-X-STREAM-INF');
+          final vod = isMaster || t.contains('#EXT-X-ENDLIST');
+          _castHlsVod = vod;
+          CastLog.write('cast hls type=${isMaster ? 'master' : 'media'} '
+              'vod=$vod host=$host');
           // 拿到真清单：若是靠换 UA 拿到的，把这个 UA 交给播放内核
           return ua == baseUa ? null : (url: '', ua: ua);
         }

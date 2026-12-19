@@ -74,6 +74,15 @@ class DlnaService {
   /// 巡检节拍：网卡没变化时也用它驱动「定期补 join / 定期重建接收 socket」
   int _watchTick = 0;
 
+  /// 最近一次记录 M-SEARCH 的时刻。
+  /// 热点下「NewBox/SonicePlus 搜不到设备」时，先看这条包到底有没有到：
+  /// 没有 = 热点的网络共享把组播过滤了，App 这边无能为力；有 = 我们的
+  /// 应答丢了/地址不对，那时才需要改应答路径。
+  DateTime? _lastSearchLogAt;
+
+  /// alive 轮次计数：每 6 轮（约 30 秒）额外补发一次子网广播 / 网关单播
+  int _aliveTick = 0;
+
   /// 巡检重入保护（_watchNetwork 是异步的）
   bool _netRefreshing = false;
 
@@ -492,6 +501,15 @@ class DlnaService {
       if (!msg.toUpperCase().contains('M-SEARCH')) return;
       final st = _headerValue(msg, 'ST');
       if (st == null || st.isEmpty) return;
+      // 诊断：记录主动搜索是否真的到达本机（3 秒一条，防刷屏）
+      final now = DateTime.now();
+      final lastLog = _lastSearchLogAt;
+      if (lastLog == null ||
+          now.difference(lastLog) >= const Duration(seconds: 3)) {
+        _lastSearchLogAt = now;
+        CastLog.write('DLNA M-SEARCH from ${dg.address.address}:${dg.port} '
+            'st=$st');
+      }
       _respondSearch(dg.address, dg.port, st);
     });
   }
@@ -743,6 +761,55 @@ class DlnaService {
         pktFor: (ip) => build('http://$ip:$_port/device.xml'),
       );
     }
+    // 热点兜底：手机开热点时，安卓/iOS 的网络共享常常把 SSDP 组播过滤
+    // 掉——NewBox / SonicePlus 这类「只发 M-SEARCH 主动搜索」的客户端
+    // 因此永远搜不到本机，而微信/抖音（乐播 SDK，听 alive + 私有单播）
+    // 照样能投。子网广播通常还会转发（DHCP 依赖它），所以每 30 秒
+    // 额外往「<子网>.255」和网关「<子网>.1」各发一轮 alive，监听 1900
+    // 的客户端有机会被动收到。
+    _aliveTick++;
+    if (_aliveTick % 6 == 0) _broadcastAlive(entries);
+  }
+
+  /// 子网广播 / 网关单播一轮 alive（热点下组播被过滤时的兜底）。
+  ///
+  /// 只按本机 IP 推 /24 广播地址（家用路由与手机热点都是 /24），
+  /// 网关取同段 .1（安卓热点 192.168.43.1、iPhone 172.20.10.1 都符合）。
+  /// 客户端不认这些包也没有副作用，最多多几个几十字节的 UDP。
+  void _broadcastAlive(List<List<String>> entries) {
+    for (final s in _ifaceSocks) {
+      final ip = s.address.address;
+      final parts = ip.split('.');
+      if (parts.length != 4) continue;
+      final subnet = '${parts[0]}.${parts[1]}.${parts[2]}';
+      try {
+        s.broadcastEnabled = true;
+      } catch (_) {}
+      for (final host in ['$subnet.255', '$subnet.1']) {
+        final InternetAddress target;
+        try {
+          target = InternetAddress(host);
+        } catch (_) {
+          continue;
+        }
+        for (final e in entries) {
+          final pkt = 'NOTIFY * HTTP/1.1\r\n'
+              'HOST: 239.255.255.250:1900\r\n'
+              'CACHE-CONTROL: max-age=1800\r\n'
+              'LOCATION: http://$ip:$_port/device.xml\r\n'
+              'NT: ${e[0]}\r\n'
+              'NTS: ssdp:alive\r\n'
+              'SERVER: Omi/1.0 UPnP/1.0\r\n'
+              'BOOTID.UPNP.ORG: 1\r\n'
+              'CONFIGID.UPNP.ORG: 1\r\n'
+              'USN: ${e[1]}\r\n\r\n';
+          try {
+            s.send(pkt.codeUnits, target, 1900);
+          } catch (_) {}
+        }
+      }
+    }
+    CastLog.write('DLNA alive bcast/gw tick=$_aliveTick');
   }
 
   String get _location => 'http://$_ip:$_port/device.xml';
