@@ -2216,7 +2216,7 @@ class PlayerController extends ChangeNotifier {
     caseSensitive: false,
   );
 
-  static Channel _preferQtfmHls(Channel ch) {
+  static Channel _preferQtfmHlsImpl(Channel ch) {
     if (!ch.isRadio || ch.isWebPage || ch.streamUrls.isEmpty) return ch;
     final m = _qtfmMp3Re.firstMatch(ch.streamUrls.first.trim());
     if (m == null) return ch;
@@ -2225,6 +2225,31 @@ class PlayerController extends ChangeNotifier {
     final hls = 'https://ls-hw.qtfm.cn/live/$id/64k.m3u8';
     if (ch.streamUrls.contains(hls)) return ch;
     return ch.copyWith(streamUrls: [hls, ...ch.streamUrls]);
+  }
+
+  /// 本机内核明确播不了的 HLS 主机（本次运行内记住）。
+  ///
+  /// 实测（MDK，日志 `radio src TIMEOUT 12s … pos=0s playing=false
+  /// err=false`）：蜻蜓这类**纯音频 MPEG-TS** 清单，内核对它既不报错
+  /// 也不起播，连续 10 次、每次等满 12 秒都是 0 秒 0 状态。再给它排
+  /// 首位只会让用户每次进台先听 12 秒空白、再等备用源，最后还被判定
+  /// "链接失效"。记下来后同一主机直接走备用的 mp3。
+  final Set<String> _radioHlsDead = <String>{};
+
+  Channel _preferQtfmHls(Channel ch) {
+    if (!ch.isRadio || ch.isWebPage || ch.streamUrls.isEmpty) return ch;
+    final upgraded = _preferQtfmHlsImpl(ch);
+    // 已知播不了的 HLS 主机：不管它原本排第几，一律挪到最后。
+    // （存量台记录里 HLS 本来就在首位，只做"插队"判断救不了它们）
+    final urls = List<String>.from(upgraded.streamUrls);
+    final dead = urls.where((u) {
+      final h = Uri.tryParse(u)?.host ?? '';
+      return h.isNotEmpty && _radioHlsDead.contains(h);
+    }).toList();
+    if (dead.isEmpty || dead.length == urls.length) return upgraded;
+    urls.removeWhere(dead.contains);
+    urls.addAll(dead);
+    return upgraded.copyWith(streamUrls: urls);
   }
 
   /// 播放指定频道（从第一个源开始，失败自动尝试下一个源）
@@ -3401,10 +3426,17 @@ class PlayerController extends ChangeNotifier {
       initTimeout =
           isHls ? const Duration(seconds: 45) : const Duration(seconds: 15);
     } else if (radio && isHls) {
-      // 电台 HLS：起播要先拿主清单、再拿第一个分片。走本地代理时很快；
-      // 万一没走成代理（下面会直接换源），也不该在这里耗满 25 秒。
-      final s = _settings.sourceTimeoutSeconds.clamp(3, 60);
-      initTimeout = Duration(seconds: s < 12 ? 12 : s);
+      // 电台 HLS：能播的内核一般秒开。实测某台连续 10 次都是「等满 12 秒
+      // 仍然 pos=0 / playing=false / err=false」——内核既不报错也不起播，
+      // 再等下去只是白等，所以 6 秒判死，早点换到能播的备用源。
+      final hlsSecs = _settings.sourceTimeoutSeconds.clamp(6, 12);
+      initTimeout = Duration(seconds: hlsSecs);
+    } else if (radio) {
+      // 电台直连（mp3/aac）：实测正常起播常要 4~5 秒，而用户设置默认 5 秒，
+      // 正好卡在边界上——一半概率把"正常起播"误判成失败，于是换源→重试，
+      // 正是「每 20 秒重新加载一次」的来源。电台至少给 12 秒。
+      final s = _settings.sourceTimeoutSeconds;
+      initTimeout = Duration(seconds: s < 12 ? 12 : s.clamp(3, 60));
     } else {
       initTimeout =
           Duration(seconds: _settings.sourceTimeoutSeconds.clamp(3, 60));
@@ -3488,6 +3520,20 @@ class PlayerController extends ChangeNotifier {
             'url=${_shortUrl(entryUrl)} next=$hasNextSource '
             'pos=${c.value.position.inSeconds}s playing=${c.value.isPlaying} '
             'err=${c.value.hasError}');
+      }
+      // 电台 HLS「既不报错也不起播」= 本机内核播不了这路（实测蜻蜓的
+      // 纯音频 TS）。记进 _radioHlsDead，之后的换台/重试直接跳过它，
+      // 不再每次都先空等一轮。
+      if (channel.isRadio &&
+          isHls &&
+          !_isCasting &&
+          !c.value.isPlaying &&
+          c.value.position.inMilliseconds < 300 &&
+          !c.value.hasError) {
+        final deadHost = Uri.tryParse(entryUrl)?.host ?? '';
+        if (deadHost.isNotEmpty && _radioHlsDead.add(deadHost)) {
+          CastLog.write('radio hls dead (no start, no error) host=$deadHost');
+        }
       }
       // 电台超时但内核其实已经在出声（位置已推进 / 状态为播放）：说明只是
       // initialize 的完成比阈值晚到。旧逻辑把这个实例静默丢弃、换备用源、
@@ -4923,6 +4969,12 @@ class PlayerController extends ChangeNotifier {
         // 期间用户已切台/手动重试/开始投屏：放弃本次自动重试
         if (!identical(_currentChannel, ch) || _isCasting) {
           return;
+        }
+        // 电台：本机播不了的 HLS 主机已记进 _radioHlsDead，重试前再排一次
+        // 源顺序（把它挪到最后），别每一轮都从它开始空等一轮超时。
+        final cur = _currentChannel;
+        if (cur != null && cur.isRadio) {
+          _currentChannel = _preferQtfmHls(cur);
         }
         _sourceIndex = 0;
         _playCurrentSource();
