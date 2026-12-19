@@ -36,6 +36,7 @@ import 'media/omi_video_engine.dart';
 import 'icy_metadata_reader.dart';
 import 'media_capture_service.dart';
 import 'radio_library.dart';
+import 'radio_hls_proxy.dart';
 import 'channel_blacklist.dart';
 import 'channel_alias.dart';
 import 'scene_favorites.dart';
@@ -2242,6 +2243,9 @@ class PlayerController extends ChangeNotifier {
     }
     // 新频道 = 新收听会话：清空上一台的曲目栈
     if (_currentChannel?.id != channel.id) {
+      // 换台：上一台若在用电台 HLS 代理，先关掉（新台不是电台 HLS 时
+      // 就再没人会去停它，服务与缓存会一直挂着）
+      unawaited(RadioHlsProxy.stop());
       _radioTracks.clear();
       _lastMediaTitle = '';
       _displayTrack = '';
@@ -3236,6 +3240,22 @@ class PlayerController extends ChangeNotifier {
       // 预检期间用户已切台/结束投屏：本代作废
       if (gen != _playGeneration) return;
     }
+    // 电台 HLS 经本地代理（[RadioHlsProxy]）：蜻蜓源清单里的分片是协议
+    // 相对写法（//ls-hw-ot.qtfm.cn/live/336/64k-1.ts），部分内核解析不了；
+    // 且内核按顺序逐片拉，网络一抖就断在分片边界。代理把分片绝对化、
+    // 让分片走内存 LRU 并后台并行预取 3 片。
+    // 注意：只有交给内核的地址换成 127.0.0.1，UI/记录/收藏仍用原始地址；
+    // 代理起不来时 start() 返回原地址，不影响播放。
+    var playUrl = streamUrl;
+    if (radio && isHls) {
+      playUrl = await RadioHlsProxy.start(
+        streamUrl,
+        userAgent: headers['User-Agent'] ?? '',
+        referer: headers['Referer'] ?? '',
+      );
+      // 起代理期间用户已切台：本代作废
+      if (gen != _playGeneration) return;
+    }
     final path = (Uri.tryParse(streamUrl)?.path ?? '').toLowerCase();
     final segName = path.split('/').isEmpty ? '' : path.split('/').last;
     final dotIdx = segName.lastIndexOf('.');
@@ -3281,7 +3301,8 @@ class PlayerController extends ChangeNotifier {
     // 视频与电台统一走 MDK。电台原本依赖 libmpv 的 ICY 曲目名，
     // 现在由 [IcyMetadataReader] 自己补（见起播成功后的启动逻辑）。
     final c = createOmiVideoBackend(
-      url: Uri.parse(streamUrl),
+      // 电台 HLS 此时已是本地代理地址（其余情况 playUrl == streamUrl）
+      url: Uri.parse(playUrl),
       // UA/Referer 由 fvp 经 ffmpeg 透传；Web 端直接给 video 元素
       headers: headers.isEmpty ? null : headers,
       formatHint: formatHint,
@@ -4013,6 +4034,8 @@ class PlayerController extends ChangeNotifier {
     try {
       await audioStop().timeout(const Duration(milliseconds: 400));
     } catch (_) {}
+    // 内核已释放：电台 HLS 代理随之关停（进程马上销毁，不等结果）
+    unawaited(RadioHlsProxy.stop());
     // 给原生侧留一点收尾时间（服务 stopForeground / mpv 线程退出）
     await Future<void>.delayed(const Duration(milliseconds: 200));
   }
@@ -6996,6 +7019,7 @@ class PlayerController extends ChangeNotifier {
       unawaited(_videoController!.stopRecord());
     }
     _disposeVideoController();
+    unawaited(RadioHlsProxy.stop());
     WakelockPlus.disable();
     // 兜底：正常退出路径（shutdownForExit / prepareForExit）已经 await 过
     // 完整断开（含 150ms 发包窗口）。走到 dispose 时进程即将销毁，
