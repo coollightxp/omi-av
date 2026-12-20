@@ -101,8 +101,9 @@ class CastStreamProxy {
           if (range != null && !live) {
             outReq.headers.set(HttpHeaders.rangeHeader, range);
           }
-          final outResp =
-              await outReq.close().timeout(const Duration(seconds: 15));
+          final outResp = await outReq
+              .close()
+              .timeout(Duration(seconds: live ? 8 : 15));
           if (sent == 0) {
             req.response.statusCode = outResp.statusCode;
             outResp.headers.forEach((name, values) {
@@ -117,8 +118,10 @@ class CastStreamProxy {
               req.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
             }
           }
-          await for (final chunk
-              in outResp.timeout(const Duration(seconds: 15))) {
+          // 直播停滞阈值更短：这类直播源常几十秒就掐一次，15 秒才判死
+          // 会让画面整整定住 15 秒；6 秒内没数据就换连接/让播放器重拉
+          await for (final chunk in outResp
+              .timeout(Duration(seconds: live ? 6 : 15))) {
             sent += chunk.length;
             req.response.add(chunk);
             await req.response.flush();
@@ -143,7 +146,9 @@ class CastStreamProxy {
           // 会携当前位置重新经代理请求（全新连接）
           CastLog.write(
               'cast proxy abort range=${range ?? "-"} sent=$sent: $e');
-          _noteAbort();
+          // 直播源每几十秒重连一次是常态，不算「网络不稳」；
+          // 这类提示只对投屏点播有意义（真正卡住不动才需要提示）
+          if (!live) _noteAbort();
           break;
         } finally {
           client.close(force: true);
@@ -176,6 +181,6 @@ class CastStreamProxy {
     }
     _lastNetWarnAt = now;
     _abortStreak = 0;
-    OsdBus.show('投屏网络不稳，正在自动重试…', icon: Icons.cast_connected);
+    OsdBus.show('网络不稳，正在自动重试…', icon: Icons.wifi_off);
   }
 }
