@@ -2401,8 +2401,18 @@ class PlayerController extends ChangeNotifier {
       _sniffedFromWeb = false;
     }
     // 网页频道（webview:// 包装的网站）：停掉视频，切到内嵌网页控件，
-    // 由网站自身的播放器播放；节目单/信息面板浮层继续显示在其上
-    if (channel.isWebPage) {
+    // 由网站自身的播放器播放；节目单/信息面板浮层继续显示在其上。
+    //
+    // 例外：地址长得像网页（站点根路径，如 https://huyazhibo.de5.net/?id=1），
+    // 但服务器 302 之后直接吐 FLV/HLS——WebView 播不了 FLV，会把它当文件
+    // 下载（用户实测：影视频道「周星驰专场」进网页直播后右上角冒出下载
+    // 图标，画面出不来）。这类先探 4KB，确认是媒体流就交给内置播放器。
+    if (channel.isWebPage &&
+        !channel.streamUrl.toLowerCase().startsWith('webview://') &&
+        await _looksLikeDirectStream(channel)) {
+      CastLog.write('web page is actually a stream, play natively: '
+          '${channel.name} url=${channel.streamUrl}');
+    } else if (channel.isWebPage) {
       await _openWebPageChannel(channel);
       return;
     }
@@ -2964,6 +2974,60 @@ class PlayerController extends ChangeNotifier {
       return false;
     } catch (_) {
       return false;
+    }
+  }
+
+  /// 探测「看起来是网页」的地址是否其实直接返回媒体流。
+  ///
+  /// 典型例子：`https://huyazhibo.de5.net/?id=11336587`（影视频道 24 小时
+  /// 轮播）。路径是 `/`，按 [Channel.isWebPage] 会判成网页，但它 302 到
+  /// `al.flv.huya.com/...flv`，WebView 只能把 FLV 当文件下载。这里跟随
+  /// 跳转读前 4KB：Content-Type 是音视频/清单，或开头是 FLV、#EXTM3U、
+  /// <MPD、ftyp、TS 同步字节（0x47），就按直播流走内置播放器。
+  ///
+  /// 只读第一块就断连，直播流不会一直下；text/html 等网页直接返回 false。
+  Future<bool> _looksLikeDirectStream(Channel channel) async {
+    final uri = Uri.tryParse(channel.streamUrl);
+    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+      return false;
+    }
+    final client = http.Client();
+    try {
+      final req = http.Request('GET', uri)
+        ..followRedirects = true
+        ..headers['Range'] = 'bytes=0-4095';
+      final ua = channel.userAgent.trim();
+      if (ua.isNotEmpty) req.headers['User-Agent'] = ua;
+      final ref = channel.httpReferer.trim();
+      if (ref.isNotEmpty) req.headers['Referer'] = ref;
+      final resp = await client.send(req).timeout(const Duration(seconds: 4));
+      if (resp.statusCode != 200 && resp.statusCode != 206) return false;
+      final ct = (resp.headers['content-type'] ?? '').toLowerCase();
+      // 网页/脚本先排除，避免把普通站点误判成流
+      if (ct.contains('text/') ||
+          ct.contains('html') ||
+          ct.contains('json') ||
+          ct.contains('javascript')) {
+        return false;
+      }
+      final first = await resp.stream.first.timeout(const Duration(seconds: 4));
+      final head = first.length > 64 ? first.sublist(0, 64) : first;
+      final txt = String.fromCharCodes(head);
+      final magic = txt.startsWith('FLV') ||
+          txt.startsWith('#EXTM3U') ||
+          txt.startsWith('<MPD') ||
+          (head.isNotEmpty && head[0] == 0x47) ||
+          (head.length >= 8 && txt.substring(4, 8) == 'ftyp');
+      return magic ||
+          ct.startsWith('video/') ||
+          ct.startsWith('audio/') ||
+          ct.contains('mpegurl') ||
+          ct.contains('dash+xml') ||
+          ct.contains('x-flv');
+    } catch (_) {
+      return false;
+    } finally {
+      client.close();
     }
   }
 
