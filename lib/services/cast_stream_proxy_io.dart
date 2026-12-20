@@ -87,6 +87,10 @@ class CastStreamProxy {
       return;
     }
     var sent = 0;
+    // 直播无缝续接次数：上游每几十秒掐一次连接，以前只能断开让内核
+    // 重拉（画面定住 1~2 秒、时间轴归零）。现在同一条下游响应里直接
+    // 换新上游连接接着写，内核看不到「流结束」，停顿只剩拼接间隙
+    var splices = 0;
     try {
       for (var attempt = 1;; attempt++) {
         final client = HttpClient()
@@ -126,6 +130,12 @@ class CastStreamProxy {
             req.response.add(chunk);
             await req.response.flush();
           }
+          if (live && sent > 0 && splices < 20) {
+            // 上游正常结束（也是掐连接最常见的形式）：立刻接新连接
+            splices++;
+            CastLog.write('cast proxy live splice#$splices sent=$sent');
+            continue;
+          }
           if (range != null || attempt > 1) {
             CastLog.write(
                 'cast proxy ok range=${range ?? "-"} bytes=$sent attempt=$attempt');
@@ -140,6 +150,12 @@ class CastStreamProxy {
                 'cast proxy retry#$attempt range=${range ?? "-"}: $e');
             await Future<void>.delayed(
                 Duration(milliseconds: attempt == 1 ? 500 : 2000));
+            continue;
+          }
+          if (live && sent > 0 && splices < 20) {
+            // 中途停滞（6 秒没数据）：同样换新连接续写到同一条响应
+            splices++;
+            CastLog.write('cast proxy live splice#$splices after stall: $e');
             continue;
           }
           // 已输出过字节的 body 中途停滞：断开，内核 avio.reconnect
