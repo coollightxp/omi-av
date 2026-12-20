@@ -2330,6 +2330,11 @@ class PlayerController extends ChangeNotifier {
     // 新的一次选台：清掉「HLS 强制直连」标记（弱盒子代理起播超时的兜底，
     // 只用一次，换台后重新从代理开始）
     _forceDirectHls = false;
+    // 同上：网页形态探测结果只对探测过的那一台有效。不清的话，播完一个
+    // 影视（302→flv）台再切普通 HLS，残留标记会把 m3u8 塞进 FLV 中转，
+    // 分片相对地址解析到 127.0.0.1 上全 404——表现就是「播过影视频道后，
+    // 正常台一个都播不了」
+    _webProbeRedirectMedia = false;
     // 全新内核会重新申请音频输出，之前的「路由失联」标记由本次起播解决
     _audioRebuildNeeded = false;
     // 内核录制绑定当前内核：换台/重播/重载都会重建内核，先把文件收尾，
@@ -3613,8 +3618,9 @@ class PlayerController extends ChangeNotifier {
     // 报 invalid or unsupported media（内核 HTTP 层不跟跳转/TLS 差异），
     // 统一改经本机中转——跳转由 Dart 跟完，内核只看到本地一条 http 流，
     // 与 Windows 上已能播的路径一致。
-    if (!_isCasting && (_webProbeRedirectMedia ||
-        streamUrl.toLowerCase().contains('.flv'))) {
+    if (!_isCasting &&
+        !isHls &&
+        (_webProbeRedirectMedia || streamUrl.toLowerCase().contains('.flv'))) {
       final local = await CastStreamProxy.instance.wrapUrl(streamUrl, live: true);
       if (gen != _playGeneration) return;
       if (local != null) {
