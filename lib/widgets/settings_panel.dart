@@ -28,6 +28,7 @@ import '../services/channel_alias.dart';
 import '../services/scene_favorites.dart';
 import '../services/radio_recorder.dart';
 import '../services/recording_share.dart';
+import '../services/cast_log.dart';
 import '../services/radio_library.dart';
 import '../services/radio_catalog.dart';
 import '../services/stream_probe.dart';
@@ -3160,10 +3161,46 @@ class _SystemSettingsTab extends StatelessWidget {
                   style: TextStyle(color: Colors.white54, fontSize: 12)),
               onTap: () async {
                 final p = await WebDiag.flush();
-                OsdBus.show(
-                  p.isEmpty ? '暂无诊断日志：请先打开一次网页频道复现故障' : '诊断日志已导出：$p',
-                  icon: Icons.bug_report_outlined,
-                );
+                if (p.isEmpty) {
+                  OsdBus.show('暂无诊断日志：请先打开一次网页频道复现故障',
+                      icon: Icons.bug_report_outlined);
+                  return;
+                }
+                // 安卓上日志在应用私有目录，文件管理器根本进不去：
+                // 直接调系统分享（发微信/邮件），否则用户拿不到文件
+                if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+                  await RecordingShare.share(p, 'omi-web-diag.log');
+                } else {
+                  OsdBus.show('诊断日志已导出：$p',
+                      icon: Icons.bug_report_outlined);
+                }
+              },
+            ),
+            // 播放/投屏日志：安卓同样在私有目录，这里一键分享出来
+            ListTile(
+              leading: const Icon(Icons.ios_share, color: Colors.white70),
+              title: const Text('导出播放/投屏日志',
+                  style: TextStyle(color: Colors.white, fontSize: 15)),
+              subtitle: const Text('播放/投屏出问题时：先复现一遍，再点这里（安卓会弹出分享）',
+                  style: TextStyle(color: Colors.white54, fontSize: 12)),
+              onTap: () async {
+                final p = await CastLog.path();
+                if (p.isEmpty) {
+                  OsdBus.show('日志不可用', icon: Icons.ios_share);
+                  return;
+                }
+                final f = File(p);
+                final ok = await f.exists() && await f.length() > 0;
+                if (!ok) {
+                  OsdBus.show('暂无日志：先播放/投屏复现一次',
+                      icon: Icons.ios_share);
+                  return;
+                }
+                if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+                  await RecordingShare.share(p, 'omi-dlna-cast.log');
+                } else {
+                  OsdBus.show('日志位置：$p', icon: Icons.ios_share);
+                }
               },
             ),
             const SizedBox(height: 16),
