@@ -178,6 +178,15 @@ class PlayerController extends ChangeNotifier {
   // 说明网络流被静默掐断（常见于 HTTP-FLV/视频号直播），需要自愈
   int _watchPosMs = -1;
   DateTime? _watchAdvanceAt;
+
+  /// 直播流被内核判「播完」（上游关连接）后的自动重拉计数。
+  /// 3 分钟窗口内最多 5 次；超过就按播放失败处理，避免无限重连。
+  int _liveEofReloads = 0;
+  DateTime? _lastLiveEofReloadAt;
+  bool _liveReloadScheduled = false;
+
+  /// 直播诊断日志节流：每推进 10 秒记一条（位置/缓冲/结束/错误）
+  int _lastLiveLogSec = -1;
   bool _stallNudged = false;
   // seek 后给看门狗 30 秒宽限期：长视频 seek 到远处缓冲慢，期间 position
   // 暂时停在目标点不动，若按正常 12 秒计时会被误判为卡顿而触发重建
@@ -684,6 +693,15 @@ class PlayerController extends ChangeNotifier {
         if (title != _lastProgramTitle) {
           _lastProgramTitle = title;
           notifyListeners();
+        }
+        // 直播诊断：每推进 10 秒记一条真实进度。卡住时能区分
+        // 「位置根本没走（内核卡死）」和「上游断流（ended/err）」。
+        final liveSec = v.position.inSeconds;
+        if (liveSec - _lastLiveLogSec >= 10 || liveSec < _lastLiveLogSec) {
+          _lastLiveLogSec = liveSec;
+          CastLog.write('live tick ch=${_currentChannel?.name ?? '-'} '
+              'pos=${liveSec}s buf=${v.isBuffering} '
+              'ended=${v.isCompleted} err=${v.hasError}');
         }
         return;
       }
@@ -2337,6 +2355,10 @@ class PlayerController extends ChangeNotifier {
     // 换频道：失败重载计数清零（同一频道最多自动重试 retryTimes 次），
     // 并取消上个频道挂起的自动重试
     _autoReloadCount = 0;
+    _liveEofReloads = 0;
+    _liveReloadScheduled = false;
+    _lastLiveEofReloadAt = null;
+    _lastLiveLogSec = -1;
     // 换台复位「网页截录不可用」的探测结果
     _webCaptureUnsupported = false;
     // 换台先停掉上一台的 ICY 连接（旧标题不能再写到新台）
@@ -4027,6 +4049,40 @@ class PlayerController extends ChangeNotifier {
         (_currentChannel?.isRadio ?? false)) {
       CastLog.write('radio completed pos=${v.position.inSeconds}s '
           'dur=${v.duration.inSeconds}s ch=${_currentChannel?.name ?? '-'}');
+    }
+    // 直播流「播完」= 上游把连接关了（FLV 直播最常见：CDN 定时掐连接、
+    // 302 的 wsTime token 到期）。以前电视这边不处理，画面就停在那儿、
+    // 什么都不发生——用户反馈「影视频道播几秒就停」。这里按同一频道
+    // 重拉（重新走 302 拿新 token），3 分钟内最多 5 次；仍不行才落到
+    // 重试/错误页，避免无限重连。
+    if (!_isCasting &&
+        v.isCompleted &&
+        _state == PlayerState.playing &&
+        !(_currentChannel?.isRadio ?? false) &&
+        !(_currentChannel?.isWebPage ?? false) &&
+        v.duration <= Duration.zero &&
+        !_liveReloadScheduled) {
+      final now = DateTime.now();
+      final last = _lastLiveEofReloadAt;
+      if (last == null ||
+          now.difference(last) > const Duration(minutes: 3)) {
+        _liveEofReloads = 0;
+      }
+      _lastLiveEofReloadAt = now;
+      _liveEofReloads++;
+      CastLog.write('live tv completed ch=${_currentChannel?.name ?? '-'} '
+          'pos=${v.position.inSeconds}s reload=$_liveEofReloads');
+      if (_liveEofReloads > 5) {
+        _enterErrorOrRetry();
+        return;
+      }
+      _liveReloadScheduled = true;
+      final chId = _currentChannel?.id;
+      Future<void>.delayed(const Duration(milliseconds: 700), () {
+        _liveReloadScheduled = false;
+        if (_isCasting || _currentChannel?.id != chId) return;
+        unawaited(_playCurrentSource());
+      });
     }
     // 投屏点播内容正常播完：状态切到 ended（DLNA 上报 STOPPED），
     // 发送端据此知道视频结束。之后按「投屏播完后」设置处理：

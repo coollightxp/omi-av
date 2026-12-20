@@ -1,4 +1,7 @@
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 
 import '../../models/channel.dart';
 import '../../services/channel_logo.dart';
@@ -14,7 +17,14 @@ import '../../services/radio_logo.dart';
 ///
 /// 电台用圆形（广播台的行业惯例），电视用圆角方形，两者靠 [circular]
 /// 区分，也可以由调用方显式指定。
-class ChannelBadge extends StatelessWidget {
+///
+/// 在线台标不走 Image.network：不少 IPTV 清单把 tvg-logo 指向已经挂掉的
+/// 图床（典型 `epg.112114.xyz`，实测连 10 秒都不响应），而 Image.network
+/// 没有超时、失败后也不记结果——列表每次重建（缩放窗口、切台刷新、滚动
+/// 回收重排）都会把整批图重新请求一遍，表现就是台标一直"慢慢生成、还总
+/// 刷新"。这里自己取字节：3 秒超时、成功后内存缓存、失败按 URL/按主机
+/// 记一段时间不再重试，界面先显示字母台标，取到图再换。
+class ChannelBadge extends StatefulWidget {
   const ChannelBadge({
     super.key,
     required this.channel,
@@ -52,75 +62,112 @@ class ChannelBadge extends StatelessWidget {
   /// 一缩就变成「圆圈中间飘一张白底小卡片」，很难看——那里传 0 充满
   final double imageInset;
 
-  bool get _isRound => circular ?? channel.isRadio;
+  @override
+  State<ChannelBadge> createState() => _ChannelBadgeState();
+}
+
+class _ChannelBadgeState extends State<ChannelBadge> {
+  Uint8List? _bytes;
+  bool _loading = false;
+
+  bool get _isRound => widget.circular ?? widget.channel.isRadio;
+
+  @override
+  void initState() {
+    super.initState();
+    _resolve();
+  }
+
+  @override
+  void didUpdateWidget(covariant ChannelBadge oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final changed = oldWidget.channel.id != widget.channel.id ||
+        oldWidget.channel.logoUrl != widget.channel.logoUrl ||
+        oldWidget.channel.name != widget.channel.name ||
+        oldWidget.extraLogoUrls.length != widget.extraLogoUrls.length;
+    if (!changed) return;
+    _bytes = null;
+    _resolve();
+  }
+
+  /// 候选顺序：源 tvg-logo → EPG 匹配 → Radio Browser
+  List<String> get _candidates => [
+        if (widget.channel.logoUrl.isNotEmpty) widget.channel.logoUrl,
+        ...widget.extraLogoUrls.where((u) => u.isNotEmpty),
+        RadioLogo.logoFor(widget.channel),
+      ].where((u) => u.isNotEmpty && !_LogoCache.isBlocked(u)).toList();
+
+  Future<void> _resolve() async {
+    if (_loading) return;
+    final urls = _candidates;
+    if (urls.isEmpty) return;
+    _loading = true;
+    try {
+      for (final u in urls) {
+        final cached = _LogoCache.memory(u);
+        if (cached != null) {
+          if (mounted) setState(() => _bytes = cached);
+          return;
+        }
+        final b = await _LogoCache.fetch(u);
+        if (b != null) {
+          if (mounted) setState(() => _bytes = b);
+          return;
+        }
+      }
+    } finally {
+      _loading = false;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     return ClipRRect(
-      borderRadius:
-          BorderRadius.circular(_isRound ? size / 2 : size * 0.22),
+      borderRadius: BorderRadius.circular(_isRound ? widget.size / 2 : widget.size * 0.22),
       child: Container(
-        width: width ?? size,
-        height: size,
-        color: background,
+        width: widget.width ?? widget.size,
+        height: widget.size,
+        color: widget.background,
         child: _content(),
       ),
     );
   }
 
   Widget _content() {
-    final asset = ChannelLogo.assetFor(channel);
+    final asset = ChannelLogo.assetFor(widget.channel);
     if (asset.isNotEmpty) {
       return _inset(Image.asset(
         asset,
         fit: BoxFit.contain,
-        errorBuilder: (_, __, ___) => _remote(0),
+        gaplessPlayback: true,
+        errorBuilder: (_, __, ___) => _letter(),
       ));
     }
-    return _remote(0);
-  }
-
-  /// 台标图在容器内的留白：官方 logo 普遍顶满画布，视觉上比旁边的
-  /// 文字大一圈。占位尺寸不动（保持与相邻元素的对齐/间距），图先
-  /// 四周各缩 [imageInset] 再 contain，看上去比例舒服（用户反馈「显示有点大」）。
-  /// 字母台标不走这里——它自带 14% 内边距，再缩就太小了。
-  Widget _inset(Widget child) {
-    if (imageInset <= 0) return child;
-    return Padding(
-      padding: EdgeInsets.symmetric(
-        horizontal: (width ?? size) * imageInset,
-        vertical: size * imageInset,
-      ),
-      child: child,
-    );
-  }
-
-  /// 在线候选逐个尝试：channel.logoUrl → extraLogoUrls → Radio Browser
-  List<String> get _urls => [
-        if (channel.logoUrl.isNotEmpty) channel.logoUrl,
-        ...extraLogoUrls.where((u) => u.isNotEmpty),
-      ];
-
-  Widget _remote(int i) {
-    final urls = _urls;
-    if (i >= urls.length) return _radioThenLetter();
-    return _inset(Image.network(
-      urls[i],
-      fit: BoxFit.contain,
-      errorBuilder: (_, __, ___) => _remote(i + 1),
-    ));
-  }
-
-  Widget _radioThenLetter() {
-    final fb = RadioLogo.logoFor(channel);
-    if (fb.isNotEmpty) {
-      return _inset(Image.network(
-        fb,
+    final bytes = _bytes;
+    if (bytes != null) {
+      return _inset(Image.memory(
+        bytes,
         fit: BoxFit.contain,
+        gaplessPlayback: true,
         errorBuilder: (_, __, ___) => _letter(),
       ));
     }
     return _letter();
+  }
+
+  /// 台标图在容器内的留白：官方 logo 普遍顶满画布，视觉上比旁边的
+  /// 文字大一圈。占位尺寸不动（保持与相邻元素的对齐/间距），图先
+  /// 四周各缩 [widget.imageInset] 再 contain，看上去比例舒服。
+  /// 字母台标不走这里——它自带 14% 内边距，再缩就太小了。
+  Widget _inset(Widget child) {
+    if (widget.imageInset <= 0) return child;
+    return Padding(
+      padding: EdgeInsets.symmetric(
+        horizontal: (widget.width ?? widget.size) * widget.imageInset,
+        vertical: widget.size * widget.imageInset,
+      ),
+      child: child,
+    );
   }
 
   /// 字母台标：深蓝底 + 白色首字。
@@ -139,13 +186,13 @@ class ChannelBadge extends StatelessWidget {
       child: FittedBox(
         fit: BoxFit.scaleDown,
         child: Padding(
-          padding: EdgeInsets.all(size * 0.14),
+          padding: EdgeInsets.all(widget.size * 0.14),
           child: Text(
-            _initials(channel.name),
+            _initials(widget.channel.name),
             maxLines: 1,
             style: TextStyle(
               color: Colors.white,
-              fontSize: size * 0.46,
+              fontSize: widget.size * 0.46,
               fontWeight: FontWeight.w700,
               height: 1,
               letterSpacing: 0,
@@ -168,5 +215,106 @@ class ChannelBadge extends StatelessWidget {
     final letters = s.replaceAll(RegExp(r'[^A-Za-z0-9]'), '');
     if (letters.isEmpty) return first;
     return letters.substring(0, letters.length >= 2 ? 2 : 1).toUpperCase();
+  }
+}
+
+/// 在线台标的进程内缓存。
+class _LogoCache {
+  _LogoCache._();
+
+  /// 成功取到的图（按 URL），最多留 300 张，超出丢最早的一批
+  static final Map<String, Uint8List> _ok = {};
+
+  /// 失败过的 URL：到期前不再请求（图床挂了，重试只会更慢）
+  static final Map<String, DateTime> _badUrls = {};
+
+  /// 主机黑名单：同一主机连续失败 3 张后整段时间不再尝试，
+  /// 避免 146 个台排队等同一个挂掉的图床（每个 3 秒超时）
+  static final Map<String, DateTime> _badHosts = {};
+  static final Map<String, int> _hostFails = {};
+
+  /// 正在下载的 URL：同一张图被多处同时用到时只发一个请求
+  static final Map<String, Future<Uint8List?>> _inflight = {};
+
+  static const int _maxEntries = 300;
+  static const int _maxBytes = 24 * 1024 * 1024;
+  static int _totalBytes = 0;
+  static const Duration _urlTtl = Duration(minutes: 30);
+  static const Duration _hostTtl = Duration(minutes: 10);
+
+  static bool isBlocked(String url) {
+    final now = DateTime.now();
+    final until = _badUrls[url];
+    if (until != null && now.isBefore(until)) return true;
+    final host = Uri.tryParse(url)?.host ?? '';
+    final hostUntil = _badHosts[host];
+    return hostUntil != null && now.isBefore(hostUntil);
+  }
+
+  static Uint8List? memory(String url) => _ok[url];
+
+  static Future<Uint8List?> fetch(String url) {
+    final existing = _inflight[url];
+    if (existing != null) return existing;
+    final fut = _download(url);
+    _inflight[url] = fut;
+    return fut.whenComplete(() => _inflight.remove(url));
+  }
+
+  static void _markBad(String url) {
+    _badUrls[url] = DateTime.now().add(_urlTtl);
+    final host = Uri.tryParse(url)?.host ?? '';
+    if (host.isEmpty) return;
+    final n = (_hostFails[host] ?? 0) + 1;
+    _hostFails[host] = n;
+    if (n >= 3) {
+      _badHosts[host] = DateTime.now().add(_hostTtl);
+      _hostFails[host] = 0;
+      // 该主机下已缓存的失败 URL 一起清掉，防止无限增长
+      _badUrls.removeWhere((u, _) => (Uri.tryParse(u)?.host ?? '') == host);
+    }
+  }
+
+  static Future<Uint8List?> _download(String url) async {
+    final client = http.Client();
+    try {
+      final req = http.Request('GET', Uri.parse(url));
+      final resp = await client.send(req).timeout(const Duration(seconds: 3));
+      if (resp.statusCode != 200) {
+        _markBad(url);
+        return null;
+      }
+      final ct = (resp.headers['content-type'] ?? '').toLowerCase();
+      if (ct.isNotEmpty && !ct.contains('image')) {
+        // 图床挂掉时常返回 HTML 错误页，别把它当图缓存
+        _markBad(url);
+        return null;
+      }
+      const cap = 512 * 1024;
+      final bb = BytesBuilder(copy: false);
+      await for (final chunk in resp.stream.timeout(const Duration(seconds: 4))) {
+        bb.add(chunk);
+        if (bb.length >= cap) break;
+      }
+      final bytes = bb.takeBytes();
+      if (bytes.isEmpty) {
+        _markBad(url);
+        return null;
+      }
+      _ok[url] = bytes;
+      _totalBytes += bytes.length;
+      while (_ok.length > _maxEntries || _totalBytes > _maxBytes) {
+        final firstKey = _ok.keys.first;
+        final removed = _ok.remove(firstKey);
+        if (removed == null) break;
+        _totalBytes -= removed.length;
+      }
+      return bytes;
+    } catch (_) {
+      _markBad(url);
+      return null;
+    } finally {
+      client.close();
+    }
   }
 }
