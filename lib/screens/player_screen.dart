@@ -4035,11 +4035,14 @@ class _PlayerScreenState extends State<PlayerScreen> with WindowListener {
     // 有多少条备用源都看不到（2026-12 安卓实测）。
     // 投屏中/投屏等待时本地没有播放会话，state 可能已回落，
     // 但底栏是唯一能「断开投屏」的入口，必须放行
+    // 直播源被上游断开时 _state 会落到 ended：以前这里把 ended 也挡住，
+    // 用户看到的正是「播着播着停了，然后菜单怎么点都出不来」，连重载都
+    // 没法点。ended 现在放行——有频道就允许呼出面板自救
     if (!c.webPageActive &&
         !c.isCasting &&
         !c.castWaiting &&
         !c.awaitingChannelPick &&
-        (c.state == PlayerState.idle || c.state == PlayerState.ended)) {
+        c.state == PlayerState.idle) {
       return;
     }
     setState(() {

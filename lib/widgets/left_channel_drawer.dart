@@ -432,6 +432,10 @@ class LeftChannelDrawerState extends State<LeftChannelDrawer> {
             _selectedCategory = null;
             _kbTabFocused = false;
           });
+          // 回到分类列表时分类 ListView 是重建的，滚动位置会归零——
+          // 用户看到的正是「返回上一级就跳到最上面」。这里把来时那个
+          // 分类重新居中，层级切换前后视线不跑位
+          _scrollKeyboardTo(_categoryKeys, _kbCategoryIndex);
         case 'ok':
           if (channels.isEmpty) break;
           if (isDown) {
@@ -668,7 +672,11 @@ class LeftChannelDrawerState extends State<LeftChannelDrawer> {
           if (_selectedCategory != null)
             IconButton(
               icon: const Icon(Icons.arrow_back, color: Colors.white70),
-              onPressed: () => setState(() => _selectedCategory = null),
+              onPressed: () {
+                setState(() => _selectedCategory = null);
+                // 与左键返回一致：分类列表重建后把选中分类居中
+                _scrollKeyboardTo(_categoryKeys, _kbCategoryIndex);
+              },
             ),
           // 电台标签：搜台入口就该在列表边上，不该让用户跑设置里加
           if (_mediaTab == 1 && _selectedCategory == null)

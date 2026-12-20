@@ -3601,7 +3601,8 @@ class PlayerController extends ChangeNotifier {
     // 报 invalid or unsupported media（内核 HTTP 层不跟跳转/TLS 差异），
     // 统一改经本机中转——跳转由 Dart 跟完，内核只看到本地一条 http 流，
     // 与 Windows 上已能播的路径一致。
-    if (!_isCasting && _webProbeRedirectMedia) {
+    if (!_isCasting && (_webProbeRedirectMedia ||
+        streamUrl.toLowerCase().contains('.flv'))) {
       final local = await CastStreamProxy.instance.wrapUrl(streamUrl, live: true);
       if (gen != _playGeneration) return;
       if (local != null) {
