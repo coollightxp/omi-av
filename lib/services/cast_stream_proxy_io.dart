@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 // 仅用于 OSD 提示图标（Icons.cast_connected）；本文件其余部分纯 dart:io
@@ -95,6 +96,18 @@ class CastStreamProxy {
     // 重连时直接命中 CDN，不再回聚合页——实测聚合页高频请求直接 429，
     // 这正是「断流后越重连越卡」的主要原因
     var currentTarget = target;
+    // 直链缓存：解析过一次的 CDN 直链（含 wsSecret/wsTime 签名）在租约
+    // 内直接复用，聚合页（如 de5.net）只在过期后才再碰一次——它高频
+    // 请求会 429/Cloudflare 拦截，正是以前「越重连越卡」的根因
+    if (live) {
+      await _loadUrlCache();
+      final hit = _urlCache[target];
+      if (hit != null && _urlCacheValid(hit)) {
+        currentTarget = hit;
+        CastLog.write('cast proxy cache hit host='
+            '${Uri.tryParse(hit)?.host ?? "-"}');
+      }
+    }
     try {
       for (var attempt = 1;; attempt++) {
         final client = HttpClient()
@@ -117,6 +130,11 @@ class CastStreamProxy {
             final last = outResp.redirects.last.location.toString();
             if (last.startsWith('http') && last != currentTarget) {
               currentTarget = last;
+              if (live) {
+                _urlCache[target] = last;
+                _urlCacheAt[target] = DateTime.now().millisecondsSinceEpoch;
+                unawaited(_saveUrlCache());
+              }
               CastLog.write(
                   'cast proxy resolved host=${Uri.tryParse(last)?.host ?? "-"}');
             }
@@ -217,6 +235,66 @@ class CastStreamProxy {
     final last = _lastLiveSpliceAt;
     if (last == null) return true;
     return DateTime.now().difference(last).inSeconds >= 15;
+  }
+
+  // ==================== 直链缓存（跨重启） ====================
+
+  /// 原地址 → 解析出的 CDN 直链（带签名）
+  static final Map<String, String> _urlCache = {};
+  static final Map<String, int> _urlCacheAt = {};
+  static bool _urlCacheLoaded = false;
+  static File? _urlCacheFile;
+
+  /// 签名租约一般 5 分钟，留 1 分钟余量
+  static const int _urlCacheTtlMs = 4 * 60 * 1000;
+
+  static bool _urlCacheValid(String url) {
+    final at = _urlCacheAt[url];
+    if (at == null) return false;
+    return DateTime.now().millisecondsSinceEpoch - at < _urlCacheTtlMs;
+  }
+
+  static Future<void> _loadUrlCache() async {
+    if (_urlCacheLoaded) return;
+    _urlCacheLoaded = true;
+    try {
+      final p = await CastLog.path();
+      if (p.isEmpty) return;
+      final f = File(
+          '${File(p).parent.path}${Platform.pathSeparator}cast_url_cache.json');
+      _urlCacheFile = f;
+      if (!await f.exists()) return;
+      final m = jsonDecode(await f.readAsString());
+      if (m is! Map) return;
+      m.forEach((k, v) {
+        if (k is String && v is Map) {
+          final url = v['url'];
+          final at = v['at'];
+          if (url is String && at is int) {
+            _urlCache[k] = url;
+            _urlCacheAt[k] = at;
+          }
+        }
+      });
+    } catch (_) {}
+  }
+
+  static Future<void> _saveUrlCache() async {
+    try {
+      final f = _urlCacheFile;
+      if (f == null) return;
+      // 只留最近 200 条，避免文件无限增长
+      final keys = _urlCacheAt.keys.toList()
+        ..sort((a, b) => (_urlCacheAt[b] ?? 0).compareTo(_urlCacheAt[a] ?? 0));
+      final data = <String, Map<String, Object>>{};
+      for (final k in keys.take(200)) {
+        final url = _urlCache[k];
+        final at = _urlCacheAt[k];
+        if (url == null || at == null) continue;
+        data[k] = {'url': url, 'at': at};
+      }
+      await f.writeAsString(jsonEncode(data));
+    } catch (_) {}
   }
 
   // ==================== 弱网提示（待办 G） ====================
