@@ -704,6 +704,11 @@ class PlayerController extends ChangeNotifier {
         // 直播诊断：每推进 10 秒记一条真实进度。卡住时能区分
         // 「位置根本没走（内核卡死）」和「上游断流（ended/err）」。
         final liveSec = v.position.inSeconds;
+        // 稳定播过 30 秒：把「上游断流自动重拉」的计数清零。上游常见每
+        // 1~2 分钟掐一次连接，按次数硬顶会在看十几分钟后误判「链接失效」
+        if (_liveEofReloads > 0 && liveSec >= 30) {
+          _liveEofReloads = 0;
+        }
         if (liveSec - _lastLiveLogSec >= 10 || liveSec < _lastLiveLogSec) {
           _lastLiveLogSec = liveSec;
           CastLog.write('live tick ch=${_currentChannel?.name ?? '-'} '
@@ -3597,7 +3602,7 @@ class PlayerController extends ChangeNotifier {
     // 统一改经本机中转——跳转由 Dart 跟完，内核只看到本地一条 http 流，
     // 与 Windows 上已能播的路径一致。
     if (!_isCasting && _webProbeRedirectMedia) {
-      final local = await CastStreamProxy.instance.wrapUrl(streamUrl);
+      final local = await CastStreamProxy.instance.wrapUrl(streamUrl, live: true);
       if (gen != _playGeneration) return;
       if (local != null) {
         playUrl = local;

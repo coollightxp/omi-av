@@ -24,7 +24,14 @@ class CastStreamProxy {
   HttpServer? _server;
 
   /// 把 [rawUrl] 包装为本地代理地址；代理启动失败时返回 null（回退直连）。
-  Future<String?> wrapUrl(String rawUrl) async {
+  ///
+  /// [live] = 表示这是直播流（FLV/TS 等）：断点续传对它没有意义——上游
+  /// 根本不认 Range，每次重连都从「当前直播头」重发，内核按旧偏移继续
+  /// 解析就会错位卡死（安卓实测：断流后 5 次重连各传 60 万字节、画面
+  /// 一动不动，直到超时判结束）。直播模式下代理忽略内核的 Range：
+  /// 带偏移的重连直接回空响应，让内核当作流结束，由播放器自己重拉一路
+  /// 全新的直播（位置归零、时间戳重来）。
+  Future<String?> wrapUrl(String rawUrl, {bool live = false}) async {
     try {
       if (_server == null) {
         final s = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -33,7 +40,7 @@ class CastStreamProxy {
         CastLog.write('cast proxy listen 127.0.0.1:${s.port}');
       }
       return 'http://127.0.0.1:${_server!.port}/cast?url='
-          '${Uri.encodeComponent(rawUrl)}';
+          '${Uri.encodeComponent(rawUrl)}${live ? '&live=1' : ''}';
     } catch (e) {
       CastLog.write('cast proxy start FAILED: $e');
       return null;
@@ -69,6 +76,16 @@ class CastStreamProxy {
       return;
     }
     final range = req.headers.value(HttpHeaders.rangeHeader);
+    final live = req.uri.queryParameters['live'] == '1';
+    // 直播流 + 带偏移的重连：上游不认 Range，硬续接只会错位卡死。
+    // 直接回空响应，内核按「流结束」处理，播放器随后重拉全新一路。
+    if (live && range != null && !range.startsWith('bytes=0-')) {
+      CastLog.write('cast proxy live eof range=$range');
+      try {
+        await req.response.close();
+      } catch (_) {}
+      return;
+    }
     var sent = 0;
     try {
       for (var attempt = 1;; attempt++) {
@@ -79,8 +96,9 @@ class CastStreamProxy {
         try {
           final outReq = await client.getUrl(Uri.parse(target));
           // 裸请求转发（只带 Range）：实测给视频号 CDN 补 UA/Referer
-          // 反而会被挂死（v1.0.131 实验），保持与可用直连一致
-          if (range != null) {
+          // 反而会被挂死（v1.0.131 实验），保持与可用直连一致。
+          // 直播模式不带 Range：上游本来就不认，带了反而让某些 CDN 回半截
+          if (range != null && !live) {
             outReq.headers.set(HttpHeaders.rangeHeader, range);
           }
           final outResp =
@@ -93,8 +111,11 @@ class CastStreamProxy {
                 req.response.headers.set(name, v);
               }
             });
-            // 明确声明支持断点续传（内核判定可 seek 的依据）
-            req.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+            // 明确声明支持断点续传（内核判定可 seek 的依据）；
+            // 直播流不声明——直播不能 seek，避免内核发起偏移重连
+            if (!live) {
+              req.response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+            }
           }
           await for (final chunk
               in outResp.timeout(const Duration(seconds: 15))) {
