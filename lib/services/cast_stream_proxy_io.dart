@@ -130,10 +130,13 @@ class CastStreamProxy {
             req.response.add(chunk);
             await req.response.flush();
           }
-          if (live && sent > 0 && splices < 20) {
-            // 上游正常结束（也是掐连接最常见的形式）：立刻接新连接
+          if (live && sent > 0 && _canSplice(splices)) {
+            // 上游结束就接新连接。但必须限速：实测连得太勤（每 1~2 秒
+            // 一条）会触发 CDN 限流，每条只给几百 KB 就又掐，越拼越卡
             splices++;
+            _lastLiveSpliceAt = DateTime.now();
             CastLog.write('cast proxy live splice#$splices sent=$sent');
+            await Future<void>.delayed(const Duration(milliseconds: 400));
             continue;
           }
           if (range != null || attempt > 1) {
@@ -152,10 +155,12 @@ class CastStreamProxy {
                 Duration(milliseconds: attempt == 1 ? 500 : 2000));
             continue;
           }
-          if (live && sent > 0 && splices < 20) {
-            // 中途停滞（6 秒没数据）：同样换新连接续写到同一条响应
+          if (live && sent > 0 && _canSplice(splices)) {
+            // 中途停滞（6 秒没数据）：同样换新连接续写，稍等再连
             splices++;
+            _lastLiveSpliceAt = DateTime.now();
             CastLog.write('cast proxy live splice#$splices after stall: $e');
+            await Future<void>.delayed(const Duration(milliseconds: 600));
             continue;
           }
           // 已输出过字节的 body 中途停滞：断开，内核 avio.reconnect
@@ -177,8 +182,21 @@ class CastStreamProxy {
     }
   }
 
-  // ==================== 弱网提示（待办 G） ====================
+  /// 上次「直播无缝续接」的时刻：两次拼接至少间隔 15 秒。
+  ///
+  /// 上游正常 40~90 秒才断一次，拼接能省掉一次内核重起播；但如果
+  /// 1~2 秒就断一次（日志实测：40 秒内 20 次），说明 CDN 已经在按
+  /// 连接限流，这时再拼只会越拼越卡，宁可断开让内核重新拉一路。
+  DateTime? _lastLiveSpliceAt;
 
+  bool _canSplice(int splices) {
+    if (splices >= 6) return false;
+    final last = _lastLiveSpliceAt;
+    if (last == null) return true;
+    return DateTime.now().difference(last).inSeconds >= 15;
+  }
+
+  // ==================== 弱网提示（待办 G） ====================
   /// 连续断流计数：每次 abort +1，任意一路走通即清零。
   int _abortStreak = 0;
 
