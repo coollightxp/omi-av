@@ -91,6 +91,10 @@ class CastStreamProxy {
     // 重拉（画面定住 1~2 秒、时间轴归零）。现在同一条下游响应里直接
     // 换新上游连接接着写，内核看不到「流结束」，停顿只剩拼接间隙
     var splices = 0;
+    // 当前实际拉取地址：首跳是聚合页（如 de5.net），它会 302 到 CDN 直链。
+    // 重连时直接命中 CDN，不再回聚合页——实测聚合页高频请求直接 429，
+    // 这正是「断流后越重连越卡」的主要原因
+    var currentTarget = target;
     try {
       for (var attempt = 1;; attempt++) {
         final client = HttpClient()
@@ -98,7 +102,7 @@ class CastStreamProxy {
           // 从 45s（15×3）压到 ~17s（8+2+8+退避+...）
           ..connectionTimeout = const Duration(seconds: 8);
         try {
-          final outReq = await client.getUrl(Uri.parse(target));
+          final outReq = await client.getUrl(Uri.parse(currentTarget));
           // 裸请求转发（只带 Range）：实测给视频号 CDN 补 UA/Referer
           // 反而会被挂死（v1.0.131 实验），保持与可用直连一致。
           // 直播模式不带 Range：上游本来就不认，带了反而让某些 CDN 回半截
@@ -108,6 +112,15 @@ class CastStreamProxy {
           final outResp = await outReq
               .close()
               .timeout(Duration(seconds: live ? 8 : 15));
+          // 记住 302 链最后一段（CDN 直链），后续重连/续接直接用它
+          if (outResp.redirects.isNotEmpty) {
+            final last = outResp.redirects.last.location.toString();
+            if (last.startsWith('http') && last != currentTarget) {
+              currentTarget = last;
+              CastLog.write(
+                  'cast proxy resolved host=${Uri.tryParse(last)?.host ?? "-"}');
+            }
+          }
           if (sent == 0) {
             req.response.statusCode = outResp.statusCode;
             outResp.headers.forEach((name, values) {
@@ -146,6 +159,16 @@ class CastStreamProxy {
           _abortStreak = 0; // 这一路走通了，连续断流计数清零
           break;
         } catch (e) {
+          // CDN 直链的 wsTime 租约到期会 403/401：退回聚合页重新签发。
+          // 普通断流/停滞不动地址，继续用同一条直链重连更快
+          final es = '$e';
+          if (currentTarget != target &&
+              (es.contains('403') ||
+                  es.contains('401') ||
+                  es.contains('410'))) {
+            CastLog.write('cast proxy token refresh <- $es');
+            currentTarget = target;
+          }
           if (sent == 0 && attempt < 3) {
             // 还没向内核输出任何字节：安全地换全新连接整请求重试。
             // 重试间加退避（0.5s/2s），不在 CDN 最懵的瞬间连撞三次
