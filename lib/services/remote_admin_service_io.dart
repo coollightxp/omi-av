@@ -4,6 +4,8 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 
+import 'cast_log.dart';
+
 /// Web 管理服务回调（只使用基础类型，Web 占位实现中保持同名镜像定义）
 class RemoteAdminHooks {
   /// 返回当前全部配置快照：
@@ -229,6 +231,21 @@ class RemoteAdminService {
           (m['days'] as num?)?.toInt() ?? 7,
         );
         _json(req, {'ok': true});
+      } else if (req.method == 'GET' && path == '/api/log') {
+        // 排障日志下载：电视盒子没有顺手的文件管理器，
+        // 电脑浏览器打开管理页点一下就能把日志存下来
+        final p = await CastLog.path();
+        final f = p.isEmpty ? null : File(p);
+        if (f == null || !await f.exists()) {
+          req.response.statusCode = 404;
+          req.response.write('no log');
+        } else {
+          req.response.headers.contentType =
+              ContentType('text', 'plain', charset: 'utf-8');
+          req.response.headers.add('Content-Disposition',
+              'attachment; filename="dlna_cast.log"');
+          await req.response.addStream(f.openRead());
+        }
       } else {
         req.response.statusCode = 404;
         req.response.write('not found');
@@ -1036,6 +1053,11 @@ function renderSystem(){
   html+='<div class="group-title">手机管理</div>';
   html+=switchCard('remoteAdminEnabled','扫码管理开关','关掉后这个网页会立即断开；一般保持开启');
   html+='<div class="set-hint">与设备上的设置面板双向同步（几秒内自动刷新）。导出网页诊断日志只能在设备上操作。</div>';
+  html+='<div class="group-title">排障</div>';
+  html+='<div class="sw-row" onclick="window.open(\'/api/log\',\'_blank\')">'
+    +'<div class="sw-text"><div class="sw-title">下载播放/投屏日志</div>'
+    +'<div class="sw-sub">卡顿、断流时先在设备上复现一次，再点这里下载，发给开发者定位</div></div>'
+    +'<div class="sw-sub">下载</div></div>';
   el('list').innerHTML=html;
 }
 

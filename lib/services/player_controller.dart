@@ -188,12 +188,15 @@ class PlayerController extends ChangeNotifier {
   /// 直播诊断日志节流：每推进 10 秒记一条（位置/缓冲/结束/错误）
   int _lastLiveLogSec = -1;
 
-  /// 最近一次网页形态探测是否看到「302 跳到媒体文件」。
-  ///
+  /// 最近一次网页形态探测是否看到「302 跳到媒体文件」。  ///
   /// 这种地址在安卓内核上直连常报 invalid or unsupported media（内核的
   /// HTTP 层不跟跳转 / TLS 差异），改经本机中转（由我们跟完跳转）再喂给
   /// 内核，等价于 Windows 上已经能播的那条路径。
   bool _webProbeRedirectMedia = false;
+
+  /// HLS 起播超时后是否已改直连重试过（每个频道只兜底一次）。
+  /// 2G 盒子上本地预取代理偶尔起播超时（45s 黑屏），直连往往能起来
+  bool _forceDirectHls = false;
   bool _stallNudged = false;
   // seek 后给看门狗 30 秒宽限期：长视频 seek 到远处缓冲慢，期间 position
   // 暂时停在目标点不动，若按正常 12 秒计时会被误判为卡顿而触发重建
@@ -2324,6 +2327,9 @@ class PlayerController extends ChangeNotifier {
     // 台 id 的 HLS 分片不限速。在线目录/自定义列表里拿到的常常是 mp3 那条，
     // 这里统一把 HLS 提到首位，原 mp3 留作备用源（HLS 起不来还能退回去）。
     channel = _preferQtfmHls(channel);
+    // 新的一次选台：清掉「HLS 强制直连」标记（弱盒子代理起播超时的兜底，
+    // 只用一次，换台后重新从代理开始）
+    _forceDirectHls = false;
     // 全新内核会重新申请音频输出，之前的「路由失联」标记由本次起播解决
     _audioRebuildNeeded = false;
     // 内核录制绑定当前内核：换台/重播/重载都会重建内核，先把文件收尾，
@@ -3399,6 +3405,12 @@ class PlayerController extends ChangeNotifier {
       _sourceIndex = 0;
     }
     final gen = ++_playGeneration;
+    // 换台先把上一路的直播中转停掉：它在后台仍持着旧源在拉数据，
+    // 弱盒子（2G 内存）上会和正在起播的新台抢 CPU/带宽，表现为
+    // 「切过去像卡死、半天没换台」
+    if (!_isCasting) {
+      await CastStreamProxy.instance.stop();
+    }
     _instanceBornAt = DateTime.now();
     // 电台排障：以前日志里只有 proxy listen，看不出「谁、第几次」在重启，
     // 「每 20 秒重载一次」只能靠猜。把源序号/代际/调用方一起写下来，
@@ -3523,7 +3535,7 @@ class PlayerController extends ChangeNotifier {
     // 内核按普通流处理即可。此时地址不再是 HLS，格式提示与起播超时都
     // 要按「普通流」来算。
     var continuousTs = false;
-    if (isHls) {
+    if (isHls && !_forceDirectHls) {
       playUrl = await RadioHlsProxy.start(
         streamUrl,
         userAgent: headers['User-Agent'] ?? '',
@@ -3787,6 +3799,18 @@ class PlayerController extends ChangeNotifier {
       if (!_isCasting && !channel.isRadio && !channel.isWebPage) {
         CastLog.write('tv src TIMEOUT ${initTimeout.inSeconds}s gen=$gen '
             'url=${_shortUrl(entryUrl)} play=${_shortUrl(playUrl)}');
+      }
+      // 弱盒子（2G 内存）上本地 HLS 预取代理偶发起播超时：直连再试一次，
+      // 不直接换源/报错（用户实测：代理方式起不来，直连能播）
+      if (isHls &&
+          !_isCasting &&
+          !_forceDirectHls &&
+          playUrl != streamUrl) {
+        _forceDirectHls = true;
+        CastLog.write('tv hls init TIMEOUT, retry direct gen=$gen '
+            'host=${Uri.tryParse(streamUrl)?.host ?? '-'}');
+        await _playCurrentSource();
+        return;
       }
       if (_isCasting) {
         CastLog.write('cast init TIMEOUT ${initTimeout.inSeconds}s '
