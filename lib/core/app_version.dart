@@ -1,4 +1,4 @@
-/// 应用版本号（显示在退出卡片等处）。
+﻿/// 应用版本号（显示在退出卡片等处）。
 ///
 /// 以前这里是 `player_screen.dart` 里一个手写常量，写着写着就忘了改——
 /// 用户装了 2.1.27，退出卡片还印着 1.0.201。现在集中到这里，发版时
@@ -10,5 +10,5 @@ class AppVersion {
   AppVersion._();
 
   /// 与 `pubspec.yaml` 的 `version:` 前半段严格一致
-  static const String value = '2.4.57';
+  static const String value = '2.4.58';
 }

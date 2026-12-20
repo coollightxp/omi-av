@@ -3105,6 +3105,15 @@ class PlayerController extends ChangeNotifier {
         if (resp.statusCode != 200 && resp.statusCode != 206) {
           CastLog.write('web probe http=${resp.statusCode} '
               'url=${channel.streamUrl}');
+          // 聚合页限流/拒绝时，若有未过期的 CDN 直链就直接用它播放：
+          // 中转代理读的是同一份缓存，完全不必再问聚合页一次
+          final cached = await CastStreamProxy.cachedDirect(channel.streamUrl);
+          if (cached != null) {
+            CastLog.write('web probe use cached direct '
+                'host=${Uri.tryParse(cached)?.host ?? '-'}');
+            _webProbeRedirectMedia = true;
+            return true;
+          }
           return false;
         }
         final ct = (resp.headers['content-type'] ?? '').toLowerCase();

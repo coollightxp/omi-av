@@ -102,7 +102,7 @@ class CastStreamProxy {
     if (live) {
       await _loadUrlCache();
       final hit = _urlCache[target];
-      if (hit != null && _urlCacheValid(hit)) {
+      if (hit != null && _urlCacheValid(target)) {
         currentTarget = hit;
         CastLog.write('cast proxy cache hit host='
             '${Uri.tryParse(hit)?.host ?? "-"}');
@@ -248,10 +248,22 @@ class CastStreamProxy {
   /// 签名租约一般 5 分钟，留 1 分钟余量
   static const int _urlCacheTtlMs = 4 * 60 * 1000;
 
-  static bool _urlCacheValid(String url) {
-    final at = _urlCacheAt[url];
+  /// [key] 是**原地址**（缓存表的键），不是解析后的直链
+  static bool _urlCacheValid(String key) {
+    final at = _urlCacheAt[key];
     if (at == null) return false;
     return DateTime.now().millisecondsSinceEpoch - at < _urlCacheTtlMs;
+  }
+
+  /// 取 [rawUrl] 已解析出的 CDN 直链（租约内才算命中）。
+  ///
+  /// 供网页形态探测复用：聚合页（de5.net 之类）对高频访问会 429，
+  /// 但手上有未过期的直链时完全不必再问它一次，直接播。
+  static Future<String?> cachedDirect(String rawUrl) async {
+    await _loadUrlCache();
+    final hit = _urlCache[rawUrl];
+    if (hit == null || !_urlCacheValid(rawUrl)) return null;
+    return hit;
   }
 
   static Future<void> _loadUrlCache() async {
