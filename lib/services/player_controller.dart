@@ -3013,44 +3013,91 @@ class PlayerController extends ChangeNotifier {
     if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
       return false;
     }
-    final client = http.Client();
+    final ua = channel.userAgent.trim();
+    final ref = channel.httpReferer.trim();
+    void hdrs(http.BaseRequest r) {
+      if (ua.isNotEmpty) r.headers['User-Agent'] = ua;
+      if (ref.isNotEmpty) r.headers['Referer'] = ref;
+    }
+
+    // ① 先只看跳转目标：影视频道这类地址固定 302 到 *.flv。
+    // 只发一次不跟随的请求、读完 Location 就断开，不依赖首包和网络速度——
+    // 安卓弱网下 3~4 秒常常拿不到首块，会误判成网页，最后白屏。
+    final c0 = http.Client();
     try {
       final req = http.Request('GET', uri)
-        ..followRedirects = true
-        ..headers['Range'] = 'bytes=0-4095';
-      final ua = channel.userAgent.trim();
-      if (ua.isNotEmpty) req.headers['User-Agent'] = ua;
-      final ref = channel.httpReferer.trim();
-      if (ref.isNotEmpty) req.headers['Referer'] = ref;
-      final resp = await client.send(req).timeout(const Duration(seconds: 4));
-      if (resp.statusCode != 200 && resp.statusCode != 206) return false;
-      final ct = (resp.headers['content-type'] ?? '').toLowerCase();
-      // 网页/脚本先排除，避免把普通站点误判成流
-      if (ct.contains('text/') ||
-          ct.contains('html') ||
-          ct.contains('json') ||
-          ct.contains('javascript')) {
-        return false;
+        ..followRedirects = false
+        ..headers['Range'] = 'bytes=0-0';
+      hdrs(req);
+      final resp = await c0.send(req).timeout(const Duration(seconds: 6));
+      final loc = resp.headers['location'] ?? '';
+      if (resp.statusCode >= 300 && resp.statusCode < 400 && loc.isNotEmpty) {
+        final lp = (Uri.tryParse(loc)?.path ?? loc).toLowerCase();
+        if (lp.endsWith('.flv') ||
+            lp.contains('.flv') ||
+            lp.endsWith('.m3u8') ||
+            lp.endsWith('.ts') ||
+            lp.endsWith('.mp4')) {
+          CastLog.write('web probe redirect->media '
+              'host=${Uri.tryParse(loc)?.host ?? '-'}');
+          return true;
+        }
       }
-      final first = await resp.stream.first.timeout(const Duration(seconds: 4));
-      final head = first.length > 64 ? first.sublist(0, 64) : first;
-      final txt = String.fromCharCodes(head);
-      final magic = txt.startsWith('FLV') ||
-          txt.startsWith('#EXTM3U') ||
-          txt.startsWith('<MPD') ||
-          (head.isNotEmpty && head[0] == 0x47) ||
-          (head.length >= 8 && txt.substring(4, 8) == 'ftyp');
-      return magic ||
-          ct.startsWith('video/') ||
-          ct.startsWith('audio/') ||
-          ct.contains('mpegurl') ||
-          ct.contains('dash+xml') ||
-          ct.contains('x-flv');
-    } catch (_) {
-      return false;
+    } catch (e) {
+      CastLog.write('web probe redirect failed: $e');
     } finally {
-      client.close();
+      c0.close();
     }
+
+    // ② 跟随跳转读首块：Content-Type 或文件头判断。
+    // 带 Range 失败（有的源对 Range 直接 4xx/超时）再去掉 Range 试一次。
+    for (final withRange in [true, false]) {
+      final client = http.Client();
+      try {
+        final req = http.Request('GET', uri)..followRedirects = true;
+        if (withRange) req.headers['Range'] = 'bytes=0-4095';
+        hdrs(req);
+        final resp = await client.send(req).timeout(const Duration(seconds: 6));
+        if (resp.statusCode != 200 && resp.statusCode != 206) {
+          CastLog.write('web probe http=${resp.statusCode} '
+              'url=${channel.streamUrl}');
+          return false;
+        }
+        final ct = (resp.headers['content-type'] ?? '').toLowerCase();
+        // 网页/脚本先排除，避免把普通站点误判成流
+        if (ct.contains('text/') ||
+            ct.contains('html') ||
+            ct.contains('json') ||
+            ct.contains('javascript')) {
+          CastLog.write('web probe html ct=$ct');
+          return false;
+        }
+        final first =
+            await resp.stream.first.timeout(const Duration(seconds: 6));
+        final head = first.length > 64 ? first.sublist(0, 64) : first;
+        final txt = String.fromCharCodes(head);
+        final magic = txt.startsWith('FLV') ||
+            txt.startsWith('#EXTM3U') ||
+            txt.startsWith('<MPD') ||
+            (head.isNotEmpty && head[0] == 0x47) ||
+            (head.length >= 8 && txt.substring(4, 8) == 'ftyp');
+        final ok = magic ||
+            ct.startsWith('video/') ||
+            ct.startsWith('audio/') ||
+            ct.contains('mpegurl') ||
+            ct.contains('dash+xml') ||
+            ct.contains('x-flv');
+        if (!ok) {
+          CastLog.write('web probe not media ct=$ct head=${txt.length > 12 ? txt.substring(0, 12) : txt}');
+        }
+        return ok;
+      } catch (e) {
+        CastLog.write('web probe attempt range=$withRange failed: $e');
+      } finally {
+        client.close();
+      }
+    }
+    return false;
   }
 
   /// 登记嗅探到的可直连流为「内置播放器播放」按钮的手动目标。
