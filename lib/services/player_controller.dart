@@ -197,6 +197,10 @@ class PlayerController extends ChangeNotifier {
   /// HLS 起播超时后是否已改直连重试过（每个频道只兜底一次）。
   /// 2G 盒子上本地预取代理偶尔起播超时（45s 黑屏），直连往往能起来
   bool _forceDirectHls = false;
+
+  /// 网页形态探测最后一次拿到的 HTTP 状态码（0 = 未探测/异常）。
+  /// 429/403 说明是源站限流，这时不能退进网页播放——WebView 只会白屏
+  int _webProbeStatus = 0;
   bool _stallNudged = false;
   // seek 后给看门狗 30 秒宽限期：长视频 seek 到远处缓冲慢，期间 position
   // 暂时停在目标点不动，若按正常 12 秒计时会被误判为卡顿而触发重建
@@ -2458,6 +2462,18 @@ class PlayerController extends ChangeNotifier {
       CastLog.write('web page is actually a stream, play natively: '
           '${channel.name} url=${channel.streamUrl}');
     } else if (channel.isWebPage) {
+      // 源站限流（影视专场这类聚合页高频访问会 429/Cloudflare 拦截）：
+      // 直接给出明确提示，不要退进网页播放（只会白屏/弹下载图标）
+      if (_webProbeStatus == 429 ||
+          _webProbeStatus == 403 ||
+          _webProbeStatus == 503) {
+        CastLog.write('web probe rate-limited http=$_webProbeStatus '
+            'url=${channel.streamUrl}');
+        _state = PlayerState.error;
+        _lastError = '源站暂时限流（HTTP $_webProbeStatus），请稍后重试或换个频道';
+        notifyListeners();
+        return;
+      }
       await _openWebPageChannel(channel);
       return;
     }
@@ -3033,6 +3049,7 @@ class PlayerController extends ChangeNotifier {
   /// 只读第一块就断连，直播流不会一直下；text/html 等网页直接返回 false。
   Future<bool> _looksLikeDirectStream(Channel channel) async {
     _webProbeRedirectMedia = false;
+    _webProbeStatus = 0;
     final uri = Uri.tryParse(channel.streamUrl);
     if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
       return false;
@@ -3054,6 +3071,7 @@ class PlayerController extends ChangeNotifier {
         ..headers['Range'] = 'bytes=0-0';
       hdrs(req);
       final resp = await c0.send(req).timeout(const Duration(seconds: 6));
+      _webProbeStatus = resp.statusCode;
       final loc = resp.headers['location'] ?? '';
       if (resp.statusCode >= 300 && resp.statusCode < 400 && loc.isNotEmpty) {
         final lp = (Uri.tryParse(loc)?.path ?? loc).toLowerCase();
@@ -3083,6 +3101,7 @@ class PlayerController extends ChangeNotifier {
         if (withRange) req.headers['Range'] = 'bytes=0-4095';
         hdrs(req);
         final resp = await client.send(req).timeout(const Duration(seconds: 6));
+        _webProbeStatus = resp.statusCode;
         if (resp.statusCode != 200 && resp.statusCode != 206) {
           CastLog.write('web probe http=${resp.statusCode} '
               'url=${channel.streamUrl}');
