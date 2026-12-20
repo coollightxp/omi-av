@@ -187,6 +187,13 @@ class PlayerController extends ChangeNotifier {
 
   /// 直播诊断日志节流：每推进 10 秒记一条（位置/缓冲/结束/错误）
   int _lastLiveLogSec = -1;
+
+  /// 最近一次网页形态探测是否看到「302 跳到媒体文件」。
+  ///
+  /// 这种地址在安卓内核上直连常报 invalid or unsupported media（内核的
+  /// HTTP 层不跟跳转 / TLS 差异），改经本机中转（由我们跟完跳转）再喂给
+  /// 内核，等价于 Windows 上已经能播的那条路径。
+  bool _webProbeRedirectMedia = false;
   bool _stallNudged = false;
   // seek 后给看门狗 30 秒宽限期：长视频 seek 到远处缓冲慢，期间 position
   // 暂时停在目标点不动，若按正常 12 秒计时会被误判为卡顿而触发重建
@@ -3009,6 +3016,7 @@ class PlayerController extends ChangeNotifier {
   ///
   /// 只读第一块就断连，直播流不会一直下；text/html 等网页直接返回 false。
   Future<bool> _looksLikeDirectStream(Channel channel) async {
+    _webProbeRedirectMedia = false;
     final uri = Uri.tryParse(channel.streamUrl);
     if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
       return false;
@@ -3040,6 +3048,7 @@ class PlayerController extends ChangeNotifier {
             lp.endsWith('.mp4')) {
           CastLog.write('web probe redirect->media '
               'host=${Uri.tryParse(loc)?.host ?? '-'}');
+          _webProbeRedirectMedia = true;
           return true;
         }
       }
@@ -3394,6 +3403,12 @@ class PlayerController extends ChangeNotifier {
       CastLog.write('radio src gen=$gen i=${_sourceIndex + 1}/'
           '${channel.streamUrls.length} url=${_shortUrl(entryUrl)} '
           'state=${_state.name} caller=${_callerTag()}');
+    } else if (!channel.isWebPage) {
+      // 电视排障：安卓上报 invalid or unsupported media 时，至少要知道
+      // 是第几代、哪条源、起播前状态（以前电视这边一行都不记）。
+      CastLog.write('tv src gen=$gen i=${_sourceIndex + 1}/'
+          '${channel.streamUrls.length} url=${_shortUrl(entryUrl)} '
+          'state=${_state.name} caller=${_callerTag()}');
     }
     // 后台换台不要进 loading：卡片会跟着在「播放/暂停」之间闪一下，
     // 而且加载失败时用户看到的是一张不知道在干嘛的卡片。后台保持
@@ -3577,6 +3592,20 @@ class PlayerController extends ChangeNotifier {
     // 新台前播、旧台后台出声的双路直播
     if (gen != _playGeneration) return;
 
+    // 302 跳到媒体文件的「网页形态」地址（影视频道这类）：安卓内核直连
+    // 报 invalid or unsupported media（内核 HTTP 层不跟跳转/TLS 差异），
+    // 统一改经本机中转——跳转由 Dart 跟完，内核只看到本地一条 http 流，
+    // 与 Windows 上已能播的路径一致。
+    if (!_isCasting && _webProbeRedirectMedia) {
+      final local = await CastStreamProxy.instance.wrapUrl(streamUrl);
+      if (gen != _playGeneration) return;
+      if (local != null) {
+        playUrl = local;
+        CastLog.write('tv relay on 127.0.0.1 <- '
+            '${Uri.tryParse(streamUrl)?.host ?? '-'}');
+      }
+    }
+
     // 视频与电台统一走 MDK。电台原本依赖 libmpv 的 ICY 曲目名，
     // 现在由 [IcyMetadataReader] 自己补（见起播成功后的启动逻辑）。
     final c = createOmiVideoBackend(
@@ -3749,10 +3778,13 @@ class PlayerController extends ChangeNotifier {
           return;
         }
       }
+      if (!_isCasting && !channel.isRadio && !channel.isWebPage) {
+        CastLog.write('tv src TIMEOUT ${initTimeout.inSeconds}s gen=$gen '
+            'url=${_shortUrl(entryUrl)} play=${_shortUrl(playUrl)}');
+      }
       if (_isCasting) {
         CastLog.write('cast init TIMEOUT ${initTimeout.inSeconds}s '
-            'hls=$isHls host=${Uri.tryParse(streamUrl)?.host ?? ''}');
-        // 投屏首拉偶发"音频已通、视频尺寸迟迟不上报"导致 initialize 超时：
+            'hls=$isHls host=${Uri.tryParse(streamUrl)?.host ?? ''}');        // 投屏首拉偶发"音频已通、视频尺寸迟迟不上报"导致 initialize 超时：
         // 用同一 URL 原地重拉一次，仍失败再走备用源/报错
         if (!_castInitRetried) {
           _castInitRetried = true;
@@ -3791,6 +3823,10 @@ class PlayerController extends ChangeNotifier {
       }
       if (channel.isRadio) {
         CastLog.write('radio src ERROR url=${_shortUrl(entryUrl)}: $e');
+      } else if (!channel.isWebPage) {
+        CastLog.write('tv src ERROR gen=$gen i=${_sourceIndex + 1}/'
+            '${channel.streamUrls.length} url=${_shortUrl(entryUrl)} '
+            'play=${_shortUrl(playUrl)}: $e');
       }
       // 自动尝试下一个源
       if (hasNextSource) {
@@ -5118,6 +5154,11 @@ class PlayerController extends ChangeNotifier {
     // 投屏接收中：播放会话由发送端控制，本地重载只会与发送端进度
     // 脱钩，直接忽略（投屏卡顿由投屏看门狗自愈，或发送端重新推流）
     if (_isCasting) return;
+    // 手动重载必须清零自动重试计数：以前次数用尽后停在错误页，点「重试」
+    // 仍沿用旧计数，一失败立刻又判「链接失效」，看起来就是按钮没反应
+    _autoReloadCount = 0;
+    _liveEofReloads = 0;
+    _lastLiveEofReloadAt = null;
     OsdBus.show('正在重载「${channel.name}」', icon: Icons.refresh);
     if (_webPageActive) {
       _webReloadSerial++;
