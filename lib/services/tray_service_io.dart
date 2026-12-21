@@ -15,7 +15,7 @@ class TrayService {
 
   static final TrayService instance = TrayService._();
 
-  static const _kAppTitle = '欧米直播';
+  static const _kAppTitle = '欧米视听';
 
   final SystemTray _tray = SystemTray();
   final Menu _menu = Menu();
